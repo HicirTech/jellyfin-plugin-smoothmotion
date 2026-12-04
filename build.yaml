@@ -1,0 +1,19 @@
+---
+name: "SmoothMotion"
+guid: "d583e537-3648-4ba9-b1fc-baaa819c1b17"
+version: "0.1.0.0"
+targetAbi: "12.0.0.0"
+framework: "net10.0"
+overview: "Play video below 60 fps at 60 fps"
+description: >-
+  Adds a 60 fps choice to the video player's quality list. A worker container interpolates the
+  missing frames while the server transcodes, and the first seconds after a start or a seek play
+  as they are. Needs the SmoothMotion worker on a machine the server can reach.
+category: "General"
+owner: "HicirTech"
+artifacts:
+- "Jellyfin.Plugin.SmoothMotion.dll"
+changelog: >-
+  First release: "60 fps (interpolated)" in the quality list for video below 60 fps, interpolated
+  by a worker container while the server transcodes. A start or a seek plays the original video
+  until the interpolated video is ready.
