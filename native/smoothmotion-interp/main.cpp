@@ -165,13 +165,21 @@ struct Source {
     }
 };
 
-// Finished output frames, collected from VapourSynth's worker threads.
+// Finished output frames, collected from VapourSynth's worker threads and kept by frame number.
 struct Results {
     std::mutex mutex;
     std::condition_variable changed;
     std::map<int, const VSFrame *> frames;
     std::string error;
     int pending = 0;
+
+    void Ask(VSNode *node, int frame) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            pending++;
+        }
+        vsapi->getFrameAsync(frame, node, Done, this);
+    }
 
     static void VS_CC Done(void *user, const VSFrame *frame, int n, VSNode *, const char *error) {
         auto *results = static_cast<Results *>(user);
@@ -309,6 +317,8 @@ int main(int argc, char **argv) {
     const int total = vsapi->getVideoInfo(smooth)->numFrames;
     const int ahead = std::max(threads, 1) * kRequestsPerThread;
     const bool stats = std::getenv("SMOOTHMOTION_STATS") != nullptr;
+    // The input frame an output frame starts from.
+    const auto sourceFrame = [&](int64_t output) { return output * outDen * fpsNum / (outNum * fpsDen); };
     std::vector<uint8_t> packed(source->packed.size());
     Results results;
     int requested = 0;
@@ -317,11 +327,7 @@ int main(int argc, char **argv) {
     int64_t peakFramebuffers = 0;
     while (written < total) {
         while (requested < total && requested < written + ahead) {
-            {
-                std::lock_guard<std::mutex> lock(results.mutex);
-                results.pending++;
-            }
-            vsapi->getFrameAsync(requested++, smooth, Results::Done, &results);
+            results.Ask(smooth, requested++);
         }
 
         const VSFrame *frame = nullptr;
@@ -337,9 +343,8 @@ int main(int argc, char **argv) {
             results.frames.erase(written);
         }
 
-        // The input frame this output frame starts from; once the input has ended, stop at its last frame.
-        const int64_t from = written * outDen * fpsNum / (outNum * fpsDen);
-        if (source->ended && from >= source->count - 1) {
+        // Once the input has ended, stop at its last frame.
+        if (source->ended && sourceFrame(written) >= source->count - 1) {
             vsapi->freeFrame(frame);
             break;
         }

@@ -56,6 +56,12 @@ if [ ! -f "$VS_LIB/plugins/mvtools.so" ]; then
     pip install -q --no-build-isolation ./mvtools
 fi
 
+if [ ! -f "$HERE/smoothmotion-interp/main.cpp" ]; then
+    # Called with the script alone, as the image build does first: the dependencies are built and cached.
+    echo "dependencies built in $WORK"
+    exit 0
+fi
+
 mkdir -p "$RUNTIME"
 g++ -O2 -std=c++20 -Wall -Wextra -pthread -I vapoursynth/include \
     "$HERE/smoothmotion-interp/main.cpp" -o "$RUNTIME/smoothmotion-interp" \
