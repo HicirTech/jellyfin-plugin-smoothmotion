@@ -31,6 +31,10 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=runtime /build/runtime /opt/smoothmotion/runtime
 COPY --from=service /out /opt/smoothmotion/service
+# The licenses of what the image carries: this project's and the .NET runtime's here, the interpolation
+# libraries' in the runtime folder, and those of Debian's packages where Debian puts them.
+COPY LICENSE /opt/smoothmotion/
+COPY --from=service /usr/share/dotnet/LICENSE.txt /usr/share/dotnet/ThirdPartyNotices.txt /opt/smoothmotion/service/licenses/
 ENV ASPNETCORE_HTTP_PORTS=8791 \
     Logging__LogLevel__Microsoft.AspNetCore=Warning
 EXPOSE 8791

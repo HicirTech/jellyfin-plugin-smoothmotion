@@ -69,4 +69,11 @@ g++ -O2 -std=c++20 -Wall -Wextra -pthread -I vapoursynth/include \
 cp "$VS_LIB"/libvapoursynth.so.4 "$VS_LIB"/libvapoursynthfilters*.so "$VS_LIB/plugins/mvtools.so" "$RUNTIME/"
 cp "$(readlink -f /usr/lib/x86_64-linux-gnu/libfftw3f.so.3)" "$RUNTIME/libfftw3f.so.3"
 patchelf --set-rpath '$ORIGIN' "$RUNTIME/mvtools.so"
+
+# Each library the runtime carries comes with its license.
+mkdir -p "$RUNTIME/licenses"
+cp zimg/COPYING "$RUNTIME/licenses/zimg"
+cp vapoursynth/COPYING.LESSER "$RUNTIME/licenses/vapoursynth"
+cp mvtools/LICENSE "$RUNTIME/licenses/mvtools"
+cp /usr/share/doc/libfftw3-single3/copyright "$RUNTIME/licenses/fftw"
 echo "runtime: $RUNTIME ($(du -sh "$RUNTIME" | cut -f1))"

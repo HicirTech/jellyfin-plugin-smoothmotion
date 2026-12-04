@@ -101,6 +101,34 @@ video, takes over its slot; a second device plays the video as it is until the w
 - Jellyfin 12 on Linux.
 - Docker on the machine that runs the worker, ideally with a VA-API GPU at `/dev/dri/renderD128`.
 
+## Running the worker
+
+```sh
+docker run -d --name smoothmotion-worker --restart unless-stopped -p 8791:8791 \
+  --device /dev/dri --group-add <render group id> \
+  -e SMOOTHMOTION_TOKEN=<a long random secret> ghcr.io/hicirtech/smoothmotion-worker:<release>
+```
+
+- `<release>` is the plugin's release, such as `0.1.0`; the worker and the plugin of one release belong
+  together.
+- `SMOOTHMOTION_MAX_JOBS` (default 1) bounds the streams it interpolates at once; a server asking for more
+  plays the rest without interpolation.
+- `SMOOTHMOTION_VAAPI_DEVICE` (default `/dev/dri/renderD128`) picks the GPU; an empty value means software.
+- `GET /health` reports whether it found the GPU and how many jobs it can still take.
+
+## Installing the plugin
+
+1. In the server's dashboard, add this address to the plugin repositories:
+   `https://github.com/HicirTech/jellyfin-plugin-smoothmotion/releases/latest/download/manifest.json`
+2. Install SmoothMotion from the plugin catalog and restart the server.
+3. Open Dashboard > Plugins > SmoothMotion and fill in the worker's address, its token and this server's
+   address as the worker reaches it.
+4. Reload the web client once, so it fetches the page that carries the plugin's script.
+
+To install it by hand instead of steps 1 and 2, stop the server, unpack the release's zip into
+`plugins/SmoothMotion_<version>/` in the server's data directory (`0.1.0.0` is the version of release
+`0.1.0`) and start the server.
+
 ## Building
 
 ```sh
@@ -113,30 +141,17 @@ The plugin is `Jellyfin.Plugin.SmoothMotion/bin/Release/net10.0/Jellyfin.Plugin.
 compiles VapourSynth, zimg and MVTools at fixed releases, with the interpolator in `native/smoothmotion-interp`,
 and takes ffmpeg from the Jellyfin package repository.
 
-## Running the worker
+## Releasing
 
-```sh
-docker run -d --name smoothmotion-worker --restart unless-stopped -p 8791:8791 \
-  --device /dev/dri --group-add <render group id> \
-  -e SMOOTHMOTION_TOKEN=<a long random secret> smoothmotion-worker
-```
-
-- `SMOOTHMOTION_MAX_JOBS` (default 1) bounds the streams it interpolates at once; a server asking for more
-  plays the rest without interpolation.
-- `SMOOTHMOTION_VAAPI_DEVICE` (default `/dev/dri/renderD128`) picks the GPU; an empty value means software.
-- `GET /health` reports whether it found the GPU and how many jobs it can still take.
-
-## Installing the plugin by hand
-
-1. Stop the server.
-2. Create `plugins/SmoothMotion_0.1.0.0/` in the server's data directory and copy the DLL into it.
-3. Start the server, open Dashboard > Plugins > SmoothMotion and fill in the worker's address, its token and
-   this server's address as the worker reaches it.
-4. Reload the web client once, so it fetches the page that carries the plugin's script.
+Set the version in `Directory.Build.props` and `build.yaml`, and describe the release in the `changelog` of
+`build.yaml`. Once that is merged, push the version's tag: `v0.1.0` for `0.1.0.0`. The `build` workflow then
+publishes the plugin's zip and its repository manifest as a GitHub release, and the worker image to the
+GitHub container registry under the release's number and as `latest`.
 
 ## License
 
 GPL-3.0. See [LICENSE](LICENSE).
 
 The worker image also carries VapourSynth (LGPL-2.1), MVTools (GPL-2.0), zimg (WTFPL), FFTW (GPL-2.0 or
-later) and Jellyfin's ffmpeg build, each under its own license.
+later), the .NET runtime (MIT) and Jellyfin's ffmpeg build, each under its own license. The image holds
+their texts under `/opt/smoothmotion` and `/usr/share/doc`.
