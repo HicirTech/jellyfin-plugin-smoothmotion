@@ -23,6 +23,40 @@
     const isChinese = (document.documentElement.lang || navigator.language || '').toLowerCase().indexOf('zh') === 0;
     const label = isChinese ? '60 帧（补帧）' : '60 fps (interpolated)';
 
+    // Whether the server has a worker set up: null until it has answered, which happens once per page load.
+    let enabled = null;
+    let waiting = null;
+
+    function whenEnabled(callback) {
+        if (enabled !== null) {
+            if (enabled) {
+                callback();
+            }
+            return;
+        }
+        if (waiting) {
+            waiting.push(callback);
+            return;
+        }
+        if (!window.ApiClient) {
+            return;
+        }
+        waiting = [callback];
+        window.ApiClient.getJSON(window.ApiClient.getUrl('SmoothMotion/Status')).then(function (status) {
+            enabled = !!(status && status.Enabled);
+        }, function () {
+            enabled = false;
+        }).then(function () {
+            const callbacks = waiting;
+            waiting = null;
+            if (enabled) {
+                callbacks.forEach(function (queued) {
+                    queued();
+                });
+            }
+        });
+    }
+
     function isActive() {
         return SAVED_BITRATES.some(function (key) {
             try {
@@ -89,11 +123,31 @@
         template.parentNode.insertBefore(choice, auto ? auto.nextSibling : items[0]);
     }
 
+    // A browser's own HLS player finishes the segment it is loading before it asks for the one a seek
+    // needs, and the server may be holding that segment back for its interpolated version. Told of the
+    // seek at once, the server answers with what it has. Media events do not bubble, hence the capture.
+    document.addEventListener('seeking', function (event) {
+        const video = event.target;
+        const source = (video && (video.currentSrc || video.src)) || '';
+        const session = /[?&]PlaySessionId=([0-9a-f]+)/i.exec(source);
+        if (!session || !/[?&]Framerate=60(&|$)/i.test(source) || !window.ApiClient) {
+            return;
+        }
+        window.ApiClient.ajax({
+            type: 'POST',
+            url: window.ApiClient.getUrl('SmoothMotion/Seek', { playSessionId: session[1] })
+        }).then(null, function () {
+            // The seek goes on either way, only slower.
+        });
+    }, true);
+
     // The sheet is built in one go and then shown, so it is complete when it appears.
     new MutationObserver(function () {
         document.querySelectorAll('.actionSheet:not([' + DONE + '])').forEach(function (sheet) {
             sheet.setAttribute(DONE, '');
-            addChoice(sheet);
+            whenEnabled(function () {
+                addChoice(sheet);
+            });
         });
     }).observe(document.body, { childList: true, subtree: true });
 })();

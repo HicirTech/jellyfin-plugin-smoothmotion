@@ -1,3 +1,4 @@
+using System;
 using Jellyfin.Plugin.SmoothMotion.Transcoding;
 using Xunit;
 
@@ -19,12 +20,7 @@ public class InterpolationPlanTests
         + "-hls_segment_filename \"/cache/transcodes/abc%d.mp4\" -hls_playlist_type vod -hls_list_size 0 "
         + "-hls_segment_options movflags=+frag_discont+skip_sidx -y \"/cache/transcodes/abc.m3u8\"";
 
-    private const string SoftwareCommand =
-        "-analyzeduration 200M -probesize 1G -i file:\"/media/av/x.mp4\" -map_metadata -1 -map_chapters -1 -threads 0 -map 0:0 -map 0:1 "
-        + "-codec:v:0 libx264 -preset veryfast -crf 23 -vf \"setparams=color_primaries=bt709,scale=trunc(min(max(iw\\,ih*a)\\,1920)/2)*2:trunc(ow/a/2)*2,format=yuv420p\" "
-        + "-codec:a:0 aac -f hls -hls_time 3 -y \"/cache/transcodes/x.m3u8\"";
-
-    // The live HLS path of 12.4 with VA-API, when the server names no device and asks for 60 fps.
+    // The live HLS path of 12.4 when it asks for 60 fps: an output rate, and no device named.
     private const string LiveVaapiCommand =
         "-analyzeduration 200M -probesize 1G -f matroska -hwaccel vaapi -hwaccel_output_format vaapi -noautorotate "
         + "-i file:\"/media/av/sample.mkv\" -noautoscale -map_metadata -1 -map_chapters -1 -threads 0 -map 0:0 -map 0:1 -map -0:s "
@@ -32,94 +28,87 @@ public class InterpolationPlanTests
         + "-force_key_frames:0 \"expr:gte(t,n_forced*3)\" -vf \"setparams=color_primaries=bt709,scale_vaapi=format=nv12\" "
         + "-codec:a:0 copy -copyts -avoid_negative_ts disabled -f hls -hls_time 3 -hls_playlist_type event -y \"/cache/transcodes/l.m3u8\"";
 
-    private const string Device = "/dev/dri/renderD128";
+    private const string SoftwareCommand =
+        "-analyzeduration 200M -probesize 1G -i file:\"/media/av/x.mp4\" -map_metadata -1 -map_chapters -1 -threads 0 -map 0:0 -map 0:1 "
+        + "-codec:v:0 libx264 -preset veryfast -crf 23 -vf \"setparams=color_primaries=bt709,scale=trunc(min(max(iw\\,ih*a)\\,1920)/2)*2:trunc(ow/a/2)*2,format=yuv420p\" "
+        + "-codec:a:0 aac -f hls -hls_time 3 -y \"/cache/transcodes/x.m3u8\"";
+
+    private static readonly Uri Stream = new("http://worker:8791/jobs/abc/stream");
 
     private static readonly InterpolationPlan Plan = new("/media/av/A B.mp4", "00:30:47.460", 0, 1920, 1080, new FrameRate(30000, 1001));
 
     [Fact]
-    public void Rewrite_OpensTheConfiguredDeviceWhenTheServerNamesNone()
+    public void Rewrite_ReadsTheVideoFromTheWorkerDecodedLikeTheSource()
     {
-        var plan = Plan with { Seek = null };
-
-        var rewritten = FfmpegCommand.Parse(plan.Rewrite(FfmpegCommand.Parse(LiveVaapiCommand), "/tmp/p", Device));
-
-        Assert.Equal(Device, rewritten.ValueOf("-vaapi_device"));
-        Assert.False(rewritten.Contains("-filter_hw_device"));
-        Assert.Equal("format=nv12,hwupload", rewritten.ValueOf("-vf"));
-    }
-
-    [Fact]
-    public void Rewrite_DropsTheOutputRateBecauseThePipeCarriesIt()
-    {
-        var rewritten = FfmpegCommand.Parse(Plan.Rewrite(FfmpegCommand.Parse(LiveVaapiCommand), "/tmp/p", Device));
-
-        Assert.False(rewritten.Contains("-r"));
-        Assert.Equal("60000/1001", rewritten.ValueOf("-framerate"));
-    }
-
-    [Fact]
-    public void Rewrite_ReadsTheVideoFromThePipeAtTheSeekPosition()
-    {
-        var rewritten = FfmpegCommand.Parse(Plan.Rewrite(FfmpegCommand.Parse(VaapiCommand), "/cache/transcodes/abc.1.smoothmotion", Device));
+        var rewritten = Plan.Rewrite(FfmpegCommand.Parse(VaapiCommand), Stream, 1847.476733m);
 
         Assert.Contains(
-            "-i file:\"/media/av/A B.mp4\" -f rawvideo -pix_fmt yuv420p -video_size 1920x1080 -framerate 60000/1001 "
-            + "-itsoffset 00:30:47.460 -i \"/cache/transcodes/abc.1.smoothmotion\" -noautoscale",
-            rewritten.ToString(),
-            System.StringComparison.Ordinal);
-        Assert.Equal(2, rewritten.CountOf("-i"));
-        Assert.Equal("1:0", rewritten.ValueOf("-map"));
-        Assert.Contains("0:1", rewritten.ValuesOf("-map"));
+            "-i file:\"/media/av/A B.mp4\" -hwaccel vaapi -hwaccel_output_format vaapi -itsoffset 1847.476733 "
+            + "-f mpegts -analyzeduration 500000 -probesize 2000000 -rw_timeout 30000000 -i \"http://worker:8791/jobs/abc/stream\" -noautoscale",
+            rewritten,
+            StringComparison.Ordinal);
+        var command = FfmpegCommand.Parse(rewritten);
+        Assert.Equal(2, command.CountOf("-i"));
+        Assert.Equal("1:0", command.ValueOf("-map"));
+        Assert.True(command.Contains("-map", "0:1"));
     }
 
     [Fact]
-    public void Rewrite_UploadsToTheVaapiDeviceForAVaapiEncoder()
+    public void Rewrite_DropsTheServersFpsFilterAndKeepsTheRestOfTheChain()
     {
-        var rewritten = FfmpegCommand.Parse(Plan.Rewrite(FfmpegCommand.Parse(VaapiCommand), "/tmp/p", Device));
+        var command = VaapiCommand.Replace("-vf \"setparams=", "-vf \"fps=60,setparams=", StringComparison.Ordinal);
 
-        Assert.Equal("format=nv12,hwupload", rewritten.ValueOf("-vf"));
-        Assert.Equal("va", rewritten.ValueOf("-filter_hw_device"));
-        Assert.Equal("hevc_vaapi", rewritten.ValueOf("-codec:v:0"));
+        var rewritten = FfmpegCommand.Parse(Plan.Rewrite(FfmpegCommand.Parse(command), Stream, 1847.476733m));
+
+        Assert.Equal("setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,scale_vaapi=w=960:h=540:format=nv12", rewritten.ValueOf("-vf"));
     }
 
     [Fact]
-    public void Rewrite_KeepsTheAudioAndOutputSettings()
+    public void Rewrite_KeepsEscapedCommasInsideFilterArguments()
     {
-        var rewritten = Plan.Rewrite(FfmpegCommand.Parse(VaapiCommand), "/tmp/p", Device);
+        var command = SoftwareCommand.Replace("-vf \"setparams=", "-vf \"fps=60,setparams=", StringComparison.Ordinal);
 
-        Assert.Contains("-codec:a:0 copy -bsf:a noise=drop='lt(pts*tb\\,1847.460)' -copyts", rewritten, System.StringComparison.Ordinal);
-        Assert.EndsWith("-hls_segment_options movflags=+frag_discont+skip_sidx -y \"/cache/transcodes/abc.m3u8\"", rewritten, System.StringComparison.Ordinal);
+        var rewritten = FfmpegCommand.Parse(Plan.Rewrite(FfmpegCommand.Parse(command), Stream, 1847.476733m));
+
+        Assert.Equal("setparams=color_primaries=bt709,scale=trunc(min(max(iw\\,ih*a)\\,1920)/2)*2:trunc(ow/a/2)*2,format=yuv420p", rewritten.ValueOf("-vf"));
     }
 
     [Fact]
-    public void Rewrite_GivesASoftwareEncoderPlainFramesWithoutAnOffset()
+    public void Rewrite_KeepsTheServersFiltersAudioAndOutput()
+    {
+        var rewritten = Plan.Rewrite(FfmpegCommand.Parse(VaapiCommand), Stream, 1847.476733m);
+
+        Assert.Contains("-vf \"setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709,scale_vaapi=w=960:h=540:format=nv12\"", rewritten, StringComparison.Ordinal);
+        Assert.Contains("-codec:a:0 copy -bsf:a noise=drop='lt(pts*tb\\,1847.460)' -copyts", rewritten, StringComparison.Ordinal);
+        Assert.EndsWith("-hls_segment_options movflags=+frag_discont+skip_sidx -y \"/cache/transcodes/abc.m3u8\"", rewritten, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Rewrite_DropsTheOutputRateBecauseTheStreamCarriesIt()
+    {
+        var command = FfmpegCommand.Parse(Plan.Rewrite(FfmpegCommand.Parse(LiveVaapiCommand), Stream, 0));
+
+        Assert.False(command.Contains("-r"));
+        Assert.Equal("hevc_vaapi", command.ValueOf("-codec:v:0"));
+    }
+
+    [Fact]
+    public void Rewrite_DecodesInSoftwareAndWithoutAnOffsetWhenTheSourceIs()
     {
         var plan = Plan with { Seek = null };
 
-        var rewritten = FfmpegCommand.Parse(plan.Rewrite(FfmpegCommand.Parse(SoftwareCommand), "/tmp/p", Device));
+        var rewritten = plan.Rewrite(FfmpegCommand.Parse(SoftwareCommand), Stream, 0);
 
-        Assert.Equal("format=yuv420p", rewritten.ValueOf("-vf"));
-        Assert.False(rewritten.Contains("-itsoffset"));
-        Assert.Equal("1:0", rewritten.ValueOf("-map"));
+        Assert.Contains("-i file:\"/media/av/x.mp4\" -f mpegts -analyzeduration 500000 -probesize 2000000 -rw_timeout 30000000 -i \"http://worker:8791/jobs/abc/stream\"", rewritten, StringComparison.Ordinal);
+        Assert.Equal("1:0", FfmpegCommand.Parse(rewritten).ValueOf("-map"));
     }
 
     [Fact]
-    public void DecoderCommand_SeeksScalesAndKeepsTheSourceRate()
+    public void ToJob_CarriesSizeRatesSeekAndDevice()
     {
-        var command = string.Join(' ', Plan.DecoderCommand("/usr/lib/jellyfin-ffmpeg/ffmpeg"));
+        var job = Plan.ToJob(new Uri("http://jellyfin:8096/SmoothMotion/Source/t"), "phone");
 
-        Assert.Equal(
-            "/usr/lib/jellyfin-ffmpeg/ffmpeg -nostdin -hide_banner -loglevel error -ss 00:30:47.460 -i file:/media/av/A B.mp4 -map 0:0 "
-            + "-an -sn -dn -vf scale=1920:1080:flags=bicubic,format=yuv420p -fps_mode cfr -r 30000/1001 -f rawvideo pipe:1",
-            command);
-    }
-
-    [Fact]
-    public void InterpolatorCommand_PassesSizeAndBothRates()
-    {
-        var command = string.Join(' ', Plan.InterpolatorCommand("/rt/smoothmotion-interp", "/rt/mvtools.so"));
-
-        Assert.Equal("/rt/smoothmotion-interp 1920 1080 30000 1001 60000 1001 /rt/mvtools.so", command);
+        Assert.Equal(new InterpolationJob(new Uri("http://jellyfin:8096/SmoothMotion/Source/t"), "00:30:47.460", 0, 1920, 1080, "30000/1001", "60000/1001", "phone"), job);
     }
 
     [Fact]

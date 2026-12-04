@@ -1,7 +1,9 @@
+using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Linq;
+using System.Text.RegularExpressions;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Streaming;
 using MediaBrowser.Model.MediaInfo;
@@ -9,7 +11,7 @@ using MediaBrowser.Model.MediaInfo;
 namespace Jellyfin.Plugin.SmoothMotion.Transcoding;
 
 /// <summary>
-/// How one transcode is interpolated: which video to decode, from where, at which size and rates.
+/// How one transcode is interpolated: which video the worker decodes, from where, at which size and rates.
 /// </summary>
 /// <param name="InputPath">The source file.</param>
 /// <param name="Seek">The position the transcode starts at, as ffmpeg writes it, or <c>null</c> for the start.</param>
@@ -17,10 +19,22 @@ namespace Jellyfin.Plugin.SmoothMotion.Transcoding;
 /// <param name="Width">The output width.</param>
 /// <param name="Height">The output height.</param>
 /// <param name="SourceRate">The source frame rate.</param>
-internal sealed record InterpolationPlan(string InputPath, string? Seek, int VideoIndex, int Width, int Height, FrameRate SourceRate)
+internal sealed partial record InterpolationPlan(string InputPath, string? Seek, int VideoIndex, int Width, int Height, FrameRate SourceRate)
 {
     // 1080p at twice its rate is the largest load measured to keep up in real time.
     private const int MaxPixels = 1920 * 1080;
+
+    // A worker that sends nothing for this long has stopped; ffmpeg takes microseconds.
+    private const string ReadTimeout = "30000000";
+
+    // By default ffmpeg reads five seconds of an input before it starts, which the worker needs about four
+    // seconds to produce. Half a second of the stream carries its parameters and frame rate.
+    private const string ProbeDuration = "500000";
+    private const string ProbeBytes = "2000000";
+
+    // The options that choose how the server decodes its input. The interpolated video gets the same,
+    // so the server's filters receive the kind of frames they were built for.
+    private static readonly string[] DecodingOptions = ["-hwaccel", "-hwaccel_output_format", "-hwaccel_device"];
 
     /// <summary>
     /// Gets the frame rate of the interpolated video.
@@ -59,11 +73,25 @@ internal sealed record InterpolationPlan(string InputPath, string? Seek, int Vid
             return false;
         }
 
-        // A single input and a plain filter chain: burned-in subtitles add inputs or overlay filters.
-        if (command.CountOf("-i") != 1 || command.Contains("-filter_complex") || command.ValueOf("-vf") is not { } filters
-            || filters.Contains("subtitles", System.StringComparison.Ordinal))
+        // A single input and a plain filter chain: burned-in subtitles add inputs or a filter graph.
+        if (command.CountOf("-i") != 1 || command.Contains("-filter_complex")
+            || command.ValueOf("-vf")?.Contains("subtitles", StringComparison.Ordinal) == true)
         {
             reason = "the transcode burns in subtitles";
+            return false;
+        }
+
+        // VA-API decodes any codec the device knows; other hardware decoders are chosen per source codec
+        // and would not fit the interpolated video.
+        if (command.ValueOf("-hwaccel") is { } hwaccel && hwaccel != "vaapi")
+        {
+            reason = "the server decodes with " + hwaccel;
+            return false;
+        }
+
+        if (!command.Contains("-map", "0:" + video.Index.ToString(CultureInfo.InvariantCulture)))
+        {
+            reason = "the command does not map the video stream";
             return false;
         }
 
@@ -89,100 +117,73 @@ internal sealed record InterpolationPlan(string InputPath, string? Seek, int Vid
     }
 
     /// <summary>
-    /// Gets the command that decodes the source to raw frames at the output size on standard output.
+    /// Gets the job the worker runs for this plan.
     /// </summary>
-    /// <param name="ffmpegPath">The ffmpeg the server uses.</param>
-    /// <returns>The program and its arguments.</returns>
-    public IReadOnlyList<string> DecoderCommand(string ffmpegPath)
-    {
-        var command = new List<string> { ffmpegPath, "-nostdin", "-hide_banner", "-loglevel", "error" };
-        if (Seek is not null)
-        {
-            command.AddRange(["-ss", Seek]);
-        }
-
-        command.AddRange(
-        [
-            "-i", "file:" + InputPath, "-map", VideoMap, "-an", "-sn", "-dn",
-            "-vf", Invariant($"scale={Width}:{Height}:flags=bicubic,format=yuv420p"),
-            "-fps_mode", "cfr", "-r", SourceRate.ToString(), "-f", "rawvideo", "pipe:1"
-        ]);
-        return command;
-    }
+    /// <param name="source">Where the worker downloads the source.</param>
+    /// <param name="client">The device that plays it.</param>
+    /// <returns>The job.</returns>
+    public InterpolationJob ToJob(Uri source, string client)
+        => new(source, Seek, VideoIndex, Width, Height, SourceRate.ToString(), TargetRate.ToString(), client);
 
     /// <summary>
-    /// Gets the command that interpolates raw frames from standard input to standard output.
-    /// </summary>
-    /// <param name="executable">The interpolator.</param>
-    /// <param name="mvTools">The MVTools library it loads.</param>
-    /// <returns>The program and its arguments.</returns>
-    public IReadOnlyList<string> InterpolatorCommand(string executable, string mvTools)
-        => [executable, Invariant($"{Width}"), Invariant($"{Height}"), Invariant($"{SourceRate.Numerator}"), Invariant($"{SourceRate.Denominator}"),
-            Invariant($"{TargetRate.Numerator}"), Invariant($"{TargetRate.Denominator}"), mvTools];
-
-    /// <summary>
-    /// Changes the server's command to read the interpolated video from a pipe instead of decoding the source.
-    /// Audio, subtitles and the output settings stay as the server chose them.
+    /// Changes the server's command to take its video from the worker instead of the source.
+    /// Audio, subtitles, filters and the output settings stay as the server chose them.
     /// </summary>
     /// <param name="command">The server's ffmpeg command, changed in place.</param>
-    /// <param name="pipePath">The named pipe the interpolated frames arrive on.</param>
-    /// <param name="vaapiDevicePath">The VA-API device the server is configured with.</param>
+    /// <param name="stream">The address the worker streams the interpolated video from.</param>
+    /// <param name="firstFrame">The source's timestamp of the first frame the worker decodes, in seconds.</param>
     /// <returns>The new command line.</returns>
-    public string Rewrite(FfmpegCommand command, string pipePath, string vaapiDevicePath)
+    public string Rewrite(FfmpegCommand command, Uri stream, decimal firstFrame)
     {
-        var input = new List<string>
+        var input = new List<string>();
+        foreach (var option in DecodingOptions)
         {
-            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", Invariant($"{Width}x{Height}"), "-framerate", TargetRate.ToString()
-        };
-
-        // With -copyts the output keeps the source's timestamps, which start at the seek position.
-        if (Seek is not null && command.Contains("-copyts"))
-        {
-            input.AddRange(["-itsoffset", Seek]);
+            if (command.ValueOf(option) is { } value)
+            {
+                input.AddRange([option, value]);
+            }
         }
 
-        input.AddRange(["-i", FfmpegCommand.Quote(pipePath)]);
+        // With -copyts the output keeps the source's timestamps; the worker's stream starts at zero.
+        if (firstFrame != 0 && command.Contains("-copyts"))
+        {
+            input.AddRange(["-itsoffset", firstFrame.ToString("0.######", CultureInfo.InvariantCulture)]);
+        }
+
+        input.AddRange(
+        [
+            "-f", "mpegts", "-analyzeduration", ProbeDuration, "-probesize", ProbeBytes, "-rw_timeout", ReadTimeout,
+            "-i", FfmpegCommand.Quote(stream.AbsoluteUri)
+        ]);
         command.InsertAfterValueOf("-i", [.. input]);
         command.ReplacePair("-map", VideoMap, "1:0");
 
-        // The frames already come at the target rate; an output rate would only retime them.
-        command.RemoveWithValue("-r");
-
-        var encoder = command.ValueOf("-codec:v:0") ?? command.ValueOf("-c:v");
-        if (encoder?.EndsWith("_vaapi", System.StringComparison.Ordinal) == true)
-        {
-            // The frames arrive in memory and the encoder takes them on a VA-API device, which is not
-            // always the device the server's filters run on (that is Vulkan on AMD), and not always named.
-            command.SetValueOf("-vf", FfmpegCommand.Quote("format=nv12,hwupload"));
-            if (VaapiDevice(command) is { } device)
-            {
-                if (!command.SetValueOf("-filter_hw_device", device))
-                {
-                    command.Prepend("-filter_hw_device", device);
-                }
-            }
-            else
-            {
-                command.RemoveWithValue("-filter_hw_device");
-                command.Prepend("-vaapi_device", vaapiDevicePath);
-            }
-        }
-        else
-        {
-            command.SetValueOf("-vf", FfmpegCommand.Quote("format=yuv420p"));
-        }
-
+        // The worker's stream already has the target rate; the server's rate conversion would only retime
+        // it: 59.94 fps on a 60 fps grid repeats a frame every 17 seconds.
+        RemoveRateConversion(command);
         return command.ToString();
+    }
+
+    /// <summary>
+    /// Takes the server's rate conversion, an output rate and an fps filter, out of a command.
+    /// </summary>
+    /// <param name="command">The server's ffmpeg command, changed in place.</param>
+    public static void RemoveRateConversion(FfmpegCommand command)
+    {
+        command.RemoveWithValue("-r");
+        command.EditValue("-vf", WithoutRateConversion);
+        if (command.ValueOf("-vf")?.Length == 0)
+        {
+            command.RemoveWithValue("-vf");
+        }
     }
 
     private static int Even(int value) => value - (value % 2);
 
-    private static string Invariant(System.FormattableString text) => text.ToString(CultureInfo.InvariantCulture);
+    // Filters are separated by commas that are not escaped; filter arguments escape theirs.
+    private static string WithoutRateConversion(string filters)
+        => string.Join(',', FilterSeparator().Split(filters).Where(filter => !filter.StartsWith("fps=", StringComparison.Ordinal)));
 
-    // The name in "-init_hw_device vaapi=va@dr" or "-init_hw_device vaapi=va:/dev/dri/renderD128".
-    private static string? VaapiDevice(FfmpegCommand command)
-        => command.ValuesOf("-init_hw_device")
-            .Where(value => value.StartsWith("vaapi=", System.StringComparison.Ordinal))
-            .Select(value => value["vaapi=".Length..].Split('@', ':')[0])
-            .FirstOrDefault(name => name.Length > 0);
+    [GeneratedRegex(@"(?<!\\),")]
+    private static partial Regex FilterSeparator();
 }

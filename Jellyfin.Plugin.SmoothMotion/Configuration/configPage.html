@@ -1,0 +1,24 @@
+<div id="SmoothMotionConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-controller="__plugin/smoothmotionjs">
+    <div data-role="content">
+        <div class="content-primary">
+            <h2 class="sectionTitle">SmoothMotion</h2>
+            <p>Video below 60 fps can play at 60 fps, interpolated by the SmoothMotion worker. Fill in all three fields to turn it on.</p>
+            <form id="SmoothMotionConfigForm">
+                <div class="inputContainer">
+                    <input is="emby-input" type="url" id="WorkerAddress" label="Worker address" placeholder="http://worker-host:8791" />
+                    <div class="fieldDescription">Where the worker container listens.</div>
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="password" id="WorkerToken" label="Worker token" autocomplete="off" />
+                    <div class="fieldDescription">The SMOOTHMOTION_TOKEN the worker was started with.</div>
+                </div>
+                <div class="inputContainer">
+                    <input is="emby-input" type="url" id="ServerAddress" label="This server, as the worker reaches it" placeholder="http://jellyfin-host:8096" />
+                    <div class="fieldDescription">The worker downloads the video it interpolates from this address.</div>
+                </div>
+                <button is="emby-button" type="submit" class="raised button-submit block"><span>Save</span></button>
+                <p id="SmoothMotionStatus"></p>
+            </form>
+        </div>
+    </div>
+</div>

@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Jellyfin.Plugin.SmoothMotion\Jellyfin.Plugin.SmoothMotion.csproj" />
+    <ProjectReference Include="..\SmoothMotion.Worker\SmoothMotion.Worker.csproj" />
   </ItemGroup>
 
 </Project>

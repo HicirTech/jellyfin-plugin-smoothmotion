@@ -1,9 +1,9 @@
 using System;
 using System.Linq;
+using Jellyfin.Plugin.SmoothMotion.Playback;
 using Jellyfin.Plugin.SmoothMotion.Transcoding;
 using Jellyfin.Plugin.SmoothMotion.Web;
 using MediaBrowser.Controller;
-using MediaBrowser.Controller.Configuration;
 using MediaBrowser.Controller.MediaEncoding;
 using MediaBrowser.Controller.Plugins;
 using Microsoft.AspNetCore.Hosting;
@@ -20,6 +20,11 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     /// <inheritdoc />
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
+        serviceCollection.AddSingleton<SourceRegistry>();
+        serviceCollection.AddSingleton<WorkerClient>();
+        serviceCollection.AddSingleton<SourceProbe>();
+        serviceCollection.AddSingleton<InterpolatedSessions>();
+        serviceCollection.AddSingleton<ISeekNotices>(provider => provider.GetRequiredService<InterpolatedSessions>());
         serviceCollection.AddTransient<IStartupFilter, MiddlewareStartupFilter>();
         DecorateTranscodeManager(serviceCollection);
     }
@@ -38,8 +43,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         services.Remove(original);
         services.AddSingleton<ITranscodeManager>(provider => new InterpolatingTranscodeManager(
             CreateOriginal(original, provider),
-            provider.GetRequiredService<IMediaEncoder>(),
-            provider.GetRequiredService<IServerConfigurationManager>(),
+            provider.GetRequiredService<InterpolatedSessions>(),
             provider.GetRequiredService<ILogger<InterpolatingTranscodeManager>>()));
     }
 

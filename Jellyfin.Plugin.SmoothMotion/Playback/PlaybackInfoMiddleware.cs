@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using Jellyfin.Plugin.SmoothMotion.Transcoding;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Entities;
 using Microsoft.AspNetCore.Http;
@@ -28,6 +29,10 @@ internal sealed partial class PlaybackInfoMiddleware
     private const int MaxHeight = 1080;
     private const int MaxWidth = 1920;
 
+    // A segment is served once the next one has begun, so playback waits for two segments of interpolated
+    // video. Measured cold starts: 7.0 s with the default 3-second segments, 4.6 s with 2, 2.5 s with 1.
+    private const int SegmentSeconds = 1;
+
     private static readonly JsonNodeOptions NodeOptions = new() { PropertyNameCaseInsensitive = true };
 
     private readonly RequestDelegate _next;
@@ -44,7 +49,8 @@ internal sealed partial class PlaybackInfoMiddleware
     public async Task InvokeAsync(HttpContext context)
     {
         var request = context.Request;
-        if (PlaybackInfoPath().Match(request.Path.Value ?? string.Empty) is not { Success: true } match
+        if (WorkerSettings.Current is null
+            || PlaybackInfoPath().Match(request.Path.Value ?? string.Empty) is not { Success: true } match
             || !Guid.TryParse(match.Groups["id"].Value, out var itemId)
             || !await HasMarkerAsync(request).ConfigureAwait(false)
             || _mediaSourceManager.GetMediaStreams(itemId).FirstOrDefault(stream => stream.Type == MediaStreamType.Video) is not { } video
@@ -137,6 +143,11 @@ internal sealed partial class PlaybackInfoMiddleware
             url += string.Create(CultureInfo.InvariantCulture, $"&MaxWidth={MaxWidth}&MaxHeight={MaxHeight}");
         }
 
+        if (!SegmentLengthParameter().IsMatch(url))
+        {
+            url += string.Create(CultureInfo.InvariantCulture, $"&SegmentLength={SegmentSeconds}");
+        }
+
         return url;
     }
 
@@ -148,4 +159,7 @@ internal sealed partial class PlaybackInfoMiddleware
 
     [GeneratedRegex(@"[?&]MaxHeight=", RegexOptions.IgnoreCase)]
     private static partial Regex MaxHeightParameter();
+
+    [GeneratedRegex(@"[?&]SegmentLength=", RegexOptions.IgnoreCase)]
+    private static partial Regex SegmentLengthParameter();
 }

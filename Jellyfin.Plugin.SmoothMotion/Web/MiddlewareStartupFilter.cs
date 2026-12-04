@@ -16,6 +16,7 @@ internal sealed class MiddlewareStartupFilter : IStartupFilter
         {
             app.UseMiddleware<IndexHtmlScriptMiddleware>();
             app.UseMiddleware<PlaybackInfoMiddleware>();
+            app.UseMiddleware<SegmentMiddleware>();
             next(app);
         };
     }

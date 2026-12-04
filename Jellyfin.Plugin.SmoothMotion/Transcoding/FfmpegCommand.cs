@@ -93,6 +93,14 @@ internal sealed class FfmpegCommand
     public bool Contains(string argument) => _arguments.Contains(argument);
 
     /// <summary>
+    /// Gets a value indicating whether an option occurs with a given value.
+    /// </summary>
+    /// <param name="option">The option, such as <c>-map</c>.</param>
+    /// <param name="value">The value, as written.</param>
+    /// <returns><c>true</c> when the pair occurs.</returns>
+    public bool Contains(string option, string value) => IndexOfPair(option, value) >= 0;
+
+    /// <summary>
     /// Gets the value that follows the first occurrence of an option, without its quotes.
     /// </summary>
     /// <param name="option">The option, such as <c>-ss</c>.</param>
@@ -104,40 +112,6 @@ internal sealed class FfmpegCommand
     }
 
     /// <summary>
-    /// Gets the values of every occurrence of an option, without their quotes.
-    /// </summary>
-    /// <param name="option">The option, such as <c>-init_hw_device</c>.</param>
-    /// <returns>The values in order.</returns>
-    public IEnumerable<string> ValuesOf(string option)
-    {
-        for (var i = 0; i + 1 < _arguments.Count; i++)
-        {
-            if (_arguments[i] == option)
-            {
-                yield return Unquote(_arguments[i + 1]);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Replaces the value of the first occurrence of an option.
-    /// </summary>
-    /// <param name="option">The option.</param>
-    /// <param name="value">The new value, quoted where it needs to be.</param>
-    /// <returns><c>true</c> when the option was found.</returns>
-    public bool SetValueOf(string option, string value)
-    {
-        var index = _arguments.IndexOf(option);
-        if (index < 0 || index + 1 >= _arguments.Count)
-        {
-            return false;
-        }
-
-        _arguments[index + 1] = value;
-        return true;
-    }
-
-    /// <summary>
     /// Replaces the value of an option that has a given value.
     /// </summary>
     /// <param name="option">The option, such as <c>-map</c>.</param>
@@ -146,16 +120,14 @@ internal sealed class FfmpegCommand
     /// <returns><c>true</c> when the pair was found.</returns>
     public bool ReplacePair(string option, string value, string replacement)
     {
-        for (var i = 0; i + 1 < _arguments.Count; i++)
+        var index = IndexOfPair(option, value);
+        if (index < 0)
         {
-            if (_arguments[i] == option && _arguments[i + 1] == value)
-            {
-                _arguments[i + 1] = replacement;
-                return true;
-            }
+            return false;
         }
 
-        return false;
+        _arguments[index + 1] = replacement;
+        return true;
     }
 
     /// <summary>
@@ -176,12 +148,6 @@ internal sealed class FfmpegCommand
     }
 
     /// <summary>
-    /// Puts arguments in front of all others, where global options go.
-    /// </summary>
-    /// <param name="arguments">The arguments, quoted where they need to be.</param>
-    public void Prepend(params string[] arguments) => _arguments.InsertRange(0, arguments);
-
-    /// <summary>
     /// Inserts arguments after the value of the first occurrence of an option.
     /// </summary>
     /// <param name="option">The option, such as <c>-i</c>.</param>
@@ -199,6 +165,54 @@ internal sealed class FfmpegCommand
         return true;
     }
 
+    /// <summary>
+    /// Puts arguments in front of all others, where options for the whole command go.
+    /// </summary>
+    /// <param name="arguments">The arguments, quoted where they need to be.</param>
+    public void Prepend(params string[] arguments) => _arguments.InsertRange(0, arguments);
+
+    /// <summary>
+    /// Inserts arguments before the first occurrence of an argument.
+    /// </summary>
+    /// <param name="argument">The argument, such as <c>-i</c>.</param>
+    /// <param name="arguments">The arguments, quoted where they need to be.</param>
+    /// <returns><c>true</c> when the argument was found.</returns>
+    public bool InsertBefore(string argument, params string[] arguments)
+    {
+        var index = _arguments.IndexOf(argument);
+        if (index < 0)
+        {
+            return false;
+        }
+
+        _arguments.InsertRange(index, arguments);
+        return true;
+    }
+
+    /// <summary>
+    /// Changes the last argument, which names the output.
+    /// </summary>
+    /// <param name="edit">Turns the argument, without its quotes, into the new one.</param>
+    public void EditLast(Func<string, string> edit) => _arguments[^1] = Quote(edit(Unquote(_arguments[^1])));
+
+    /// <summary>
+    /// Changes the value of the first occurrence of an option.
+    /// </summary>
+    /// <param name="option">The option, such as <c>-vf</c>.</param>
+    /// <param name="edit">Turns the value, without its quotes, into the new one.</param>
+    /// <returns><c>true</c> when the option was found.</returns>
+    public bool EditValue(string option, Func<string, string> edit)
+    {
+        var index = _arguments.IndexOf(option);
+        if (index < 0 || index + 1 >= _arguments.Count)
+        {
+            return false;
+        }
+
+        _arguments[index + 1] = Quote(edit(Unquote(_arguments[index + 1])));
+        return true;
+    }
+
     /// <inheritdoc />
     public override string ToString() => string.Join(' ', _arguments);
 
@@ -206,4 +220,17 @@ internal sealed class FfmpegCommand
         => argument.Replace("\\\"", "\u0000", StringComparison.Ordinal)
             .Replace("\"", string.Empty, StringComparison.Ordinal)
             .Replace("\u0000", "\"", StringComparison.Ordinal);
+
+    private int IndexOfPair(string option, string value)
+    {
+        for (var i = 0; i + 1 < _arguments.Count; i++)
+        {
+            if (_arguments[i] == option && _arguments[i + 1] == value)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
 }
