@@ -18,29 +18,50 @@ internal static partial class TrackCommand
     // half second; measured, a stop took 130 to 430 ms, and 30 ms with this period.
     private const string StatsPeriod = "0.1";
 
-    // An MP4 segment counts time in units its track's header names, and ffmpeg picks the unit by frame
-    // rate: 1/30000 s for the source at 29.97 fps, 1/60000 s for the interpolated video. A player reads
-    // every segment with the one header it has, so both tracks get the same unit, one that divides the
-    // frame times of every rate from 23.976 to 60 fps.
-    private const string TimeScale = "120000";
+    // The muxer starts a new segment only at a keyframe that comes -hls_time or more after a transcode's
+    // first packet, and a transcode that starts between two frames has a first segment shorter than the
+    // playlist's. Measured: 59 of 60 frames, 0.984 s, were not cut off, and every file after that held the
+    // segment that follows its own. Half a segment is less than any transcode starts with; keyframes come
+    // only where they are forced, so no segment gets cut in two.
+    private const int ShortestSegmentShare = 2;
+
+    // The sample rate browsers and AAC in MPEG-TS take whatever the source has.
+    private const int AudioRate = 48000;
 
     /// <summary>
     /// Gets the server's command for the source as it is: at the source's frame rate, with its keyframes
     /// where the playlist puts its segments, each segment appearing only once it is complete, and a quick stop.
     /// </summary>
-    /// <param name="commandLine">The command the server built.</param>
-    /// <param name="timing">The session's segment timing.</param>
+    /// <param name="setup">How the session is transcoded, with the command the server built.</param>
     /// <returns>The command line for the server's transcode.</returns>
-    public static string ForServer(string commandLine, SegmentTiming timing)
+    public static string ForServer(SessionSetup setup)
     {
-        var command = FfmpegCommand.Parse(commandLine);
+        var timing = setup.Timing;
+        var command = FfmpegCommand.Parse(setup.Template);
+        var start = StartNumber(command);
 
         // The server would show every frame twice to reach 60 fps, which halves how fast it transcodes
         // and shows nothing more.
         InterpolationPlan.RemoveRateConversion(command);
-        command.EditValue("-force_key_frames:0", _ => timing.KeyframesFrom(StartNumber(command)));
+        command.EditValue("-force_key_frames:0", _ => timing.KeyframesFrom(start));
+        CutAtEveryKeyframe(command, timing);
+        StartAudioWithThePicture(command);
+
+        // For a segment in a video's last five seconds the server seeks to five seconds before the end
+        // instead, so that its ffmpeg has something to write, and numbers what it writes from the segment.
+        // A player takes that as its last segments and ends. Cut down to what lies after the segment's
+        // start, such a transcode can be left with nothing, and the player waits for its last segment.
+        if (SeeksTo(command, timing, start))
+        {
+            KeepVideoWhole(command, setup.Plan.SourceRate, timing.KnownFirstFrameOf(start));
+            KeepAudioWhole(command, timing.SourceTimeOf(start), setup.Runtime - timing.StartOf(start));
+        }
+        else
+        {
+            KeepAudioWhole(command, null, null);
+        }
+
         FinishSegmentsBeforeNamingThem(command);
-        CountTimeAlike(command);
         command.Prepend("-stats_period", StatsPeriod);
         return command.ToString();
     }
@@ -58,9 +79,12 @@ internal static partial class TrackCommand
     public static string ForPass(SessionSetup setup, int segment, int count, string folder)
     {
         var command = FfmpegCommand.Parse(setup.Template);
-        StartAt(command, setup.Timing, segment, folder);
+        var length = count * setup.Timing.Length;
+        var left = setup.Runtime - setup.Timing.StartOf(segment);
+        StartAt(command, setup.Timing, segment, folder, left < length ? left : length);
         InterpolationPlan.RemoveRateConversion(command);
-        command.InsertBefore("-i", "-t", (count * setup.Timing.Length).ToString("0.###", CultureInfo.InvariantCulture));
+        KeepVideoWhole(command, setup.Plan.SourceRate, setup.Timing.KnownFirstFrameOf(segment));
+        command.InsertBefore("-i", "-t", length.ToString("0.###", CultureInfo.InvariantCulture));
         return command.ToString();
     }
 
@@ -77,7 +101,7 @@ internal static partial class TrackCommand
     {
         var timing = setup.Timing;
         var command = FfmpegCommand.Parse(setup.Template);
-        StartAt(command, timing, segment, folder);
+        StartAt(command, timing, segment, folder, setup.Runtime - timing.StartOf(segment));
 
         // The server's encoder writes the shape of the source's pixels into its stream, and a player must
         // not find another in the next segment.
@@ -98,7 +122,7 @@ internal static partial class TrackCommand
         => int.TryParse(command.ValueOf("-start_number"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var segment) ? segment : 0;
 
     // Makes a command of the server's start at a segment and write into another folder, under the same names.
-    private static void StartAt(FfmpegCommand command, SegmentTiming timing, int segment, string folder)
+    private static void StartAt(FfmpegCommand command, SegmentTiming timing, int segment, string folder, decimal? videoLeft)
     {
         var seek = timing.SeekTo(segment);
         if (!command.EditValue("-ss", _ => seek))
@@ -108,21 +132,83 @@ internal static partial class TrackCommand
 
         command.EditValue("-start_number", _ => segment.ToString(CultureInfo.InvariantCulture));
         command.EditValue("-force_key_frames:0", _ => timing.KeyframesFrom(segment));
+        CutAtEveryKeyframe(command, timing);
+        StartAudioWithThePicture(command);
+        KeepAudioWhole(command, timing.SourceTimeOf(segment), videoLeft);
         DropAudioBefore(command, timing.StartOf(segment));
         command.EditValue("-hls_segment_filename", path => InFolder(folder, path));
-        command.EditValue("-hls_fmp4_init_filename", path => path.Contains('/', StringComparison.Ordinal) ? InFolder(folder, path) : path);
         command.EditLast(path => InFolder(folder, path));
         FinishSegmentsBeforeNamingThem(command);
-        CountTimeAlike(command);
     }
 
-    private static void CountTimeAlike(FfmpegCommand command)
+    // Gets whether a command of the server's seeks to the segment it numbers from: to within half a
+    // segment of its start, as the server writes the position in milliseconds.
+    private static bool SeeksTo(FfmpegCommand command, SegmentTiming timing, int segment)
+        => command.ValueOf("-ss") is { } seek
+            ? TimeSpan.TryParse(seek, CultureInfo.InvariantCulture, out var position)
+                && Math.Abs((decimal)position.TotalSeconds - timing.StartOf(segment)) < timing.Length / 2
+            : segment == 0;
+
+    private static void CutAtEveryKeyframe(FfmpegCommand command, SegmentTiming timing)
+        => command.EditValue("-hls_time", _ => (timing.Length / ShortestSegmentShare).ToString("0.###", CultureInfo.InvariantCulture));
+
+    // The muxer gives a segment the audio from its keyframe's decode time on. With B-frames that is a frame
+    // before the keyframe is shown: a frame of the source in one track, of the interpolated video in the
+    // other, so where a player went from one track to the other two frames of audio were missing. Without
+    // B-frames a segment's audio starts with its picture in every transcode.
+    private static void StartAudioWithThePicture(FfmpegCommand command)
     {
-        // Only the MP4 muxer has the option; MPEG-TS segments always count in 1/90000 s.
-        if (command.ValueOf("-hls_segment_type") == "fmp4"
-            && !command.EditValue("-hls_segment_options", options => options + ":video_track_timescale=" + TimeScale))
+        if (!command.EditValue("-bf", _ => "0") && !command.EditValue("-bf:v:0", _ => "0")
+            && !command.InsertAfterValueOf("-codec:v:0", "-bf:v:0", "0"))
         {
-            command.InsertBefore("-y", "-hls_segment_options", "video_track_timescale=" + TimeScale);
+            command.InsertBefore("-y", "-bf:v:0", "0");
+        }
+    }
+
+    // A transcode that seeks into a source without an index of its keyframes, a transport stream, gets
+    // its first picture from the next keyframe, which can be seconds after its start; measured, a player
+    // that had jumped there stood still for those seconds. The filter repeats that picture from the start
+    // on, as the worker does for the interpolated video, and fills later gaps the same way. Frames that
+    // come at the source's rate pass as they are.
+    private static void KeepVideoWhole(FfmpegCommand command, FrameRate rate, decimal? firstFrame)
+    {
+        if (firstFrame is not { } start)
+        {
+            return;
+        }
+
+        var filter = string.Create(CultureInfo.InvariantCulture, $"fps={rate}:start_time={start:0.######}");
+        if (!command.EditValue("-vf", chain => filter + "," + chain))
+        {
+            command.InsertBefore("-y", "-vf", filter);
+        }
+    }
+
+    // hls.js stops loading where two segments in a row have video and no audio, and gives up where the
+    // first segments have none. Measured with the one-second segments of these playbacks: a video whose
+    // audio ends four seconds before it, one whose audio starts four seconds into it and one with five
+    // seconds of damaged data did not play on, though the file itself did. So the audio, which these
+    // playbacks have the server encode, starts where the transcode does, has its gaps filled with silence
+    // and is padded to as long as the video goes on.
+    private static void KeepAudioWhole(FfmpegCommand command, decimal? start, decimal? videoLeft)
+    {
+        if (command.ValueOf("-codec:a:0") is null or "copy")
+        {
+            return;
+        }
+
+        // The filter counts its first timestamp in samples, so it is given the rate to count at.
+        var filters = start is { } seconds
+            ? string.Create(CultureInfo.InvariantCulture, $"aresample=sample_rate={AudioRate}:async=1:first_pts={Math.Round(seconds * AudioRate)}")
+            : "aresample=async=1";
+        if (videoLeft is > 0)
+        {
+            filters += ",apad=whole_dur=" + videoLeft.Value.ToString("0.###", CultureInfo.InvariantCulture);
+        }
+
+        if (!command.EditValue("-af", chain => chain + "," + filters))
+        {
+            command.InsertAfterValueOf("-codec:a:0", "-af", filters);
         }
     }
 

@@ -63,7 +63,7 @@ internal sealed partial record InterpolationPlan(string InputPath, string? Seek,
 
         if (!InterpolationRequest.CanInterpolate(video) || InterpolationRequest.SourceRate(video) is not { } rate)
         {
-            reason = "the source is already 60 fps, interlaced or deeper than 8 bits";
+            reason = "the source is already 60 fps, interlaced, stored turned or deeper than 8 bits";
             return false;
         }
 

@@ -14,6 +14,8 @@ The video player's quality list gets one more choice, "60 fps (interpolated)":
 - Video at 59.94 fps or more plays as before.
 - 29.97 and 23.976 fps become 59.94 fps; 30, 25 and 24 fps become 60 fps.
 - Interpolated video is at most 1080p. Larger sources are scaled down to it.
+- It comes in MPEG-TS segments, for which browsers take H.264, whatever the player gets otherwise, and
+  its audio is encoded again rather than copied.
 
 The quality list belongs to the web client, which the official Android app also uses. The choice appears
 once the plugin's settings name a worker.
@@ -37,26 +39,57 @@ An interpolated playback has two tracks of the same HLS segments:
 So a start or a seek plays the video as it is for some seconds and then turns smooth, in the same stream
 and without a reload. A slow, busy or missing worker costs smoothness; it does not stall playback.
 
+An interpolated playback rules out playing the file itself, so a video the server cannot transcode would
+not play at all, though its file plays. A transcode that does not start a playback is therefore noted: the
+web client asks again at once, and that request, like every one for the video in the next hour, is answered
+as it would be without the plugin.
+
+A file that was cut short plays up to where it ends, and past that no transcode has anything to make. The
+web client ends a playback that has started at the first segment request that is answered with an error:
+for good, without a message or another try, and also when the segment is for half a minute ahead of what
+plays. So in a playback that has started, a request for a segment that nothing can make gets no answer. The
+player plays what it has and then waits, as it does with the file itself, and the rest still plays after a
+seek back.
+
 Left to the server, a seek past what it has transcoded stops its transcode and starts another at the
 target. The part it was working on is never finished, and the next seek finds nothing either; that is why
 the plugin answers the segment requests of these playbacks itself.
 
-A player can only mix the two tracks if they cut their segments at the same frames and a segment of one
-reads like a segment of the other:
+A player goes from one track to the other in the middle of its buffer, so a segment of one has to follow
+a segment of the other like its own next segment:
 
+- The segments are MPEG-TS, also for a player that asked for fMP4. The web client plays with hls.js in
+  every browser but Safari, and hls.js hands fMP4 segments to the browser as they are, audio and video in
+  one buffer. Where the audio of two segments does not meet to the frame, the browser then discards the
+  later segment's video, and the player stands still for good: measured with H.264, whose first interpolated
+  segment came two audio frames late. MPEG-TS it takes apart itself, into a buffer each, and closes such
+  gaps. That holds for any source; the rules below keep the gaps from arising in ordinary ones.
 - The server's playlist rounds a segment up to whole source frames and milliseconds, 1.002 seconds for one
   second of 29.97 fps video, while its transcodes force a keyframe every whole second from their first frame.
   A transcode that has run for ten minutes is more than a second off one started there. Every transcode of
   the plugin puts its keyframes where the playlist puts its segments.
-- An MP4 segment counts time in a unit that its track's header names, and ffmpeg picks the unit by frame
-  rate. A player reads all segments with the one header it loaded, so both tracks use the same unit.
+- ffmpeg starts a new segment only at a keyframe that comes a segment's length after a transcode's first
+  frame, and a transcode that starts between two frames begins with a segment a frame short of that. Left
+  alone, every later file then holds the segment after its own. The plugin halves the length ffmpeg waits for.
+- ffmpeg gives a segment the audio from its keyframe's decode time on, which with B-frames is a frame
+  before the keyframe shows: a frame of the source in one track, of the interpolated video in the other.
+  All transcodes encode without B-frames, so a segment's audio starts with its picture.
+- hls.js stops loading where two segments in a row have video and no audio, and gives up on a stream
+  whose first segments have none. With one-second segments that is a video whose audio starts a few seconds
+  late, ends a few seconds early or lacks packets in a damaged stretch; such videos did not play on, though
+  the file itself did. So these playbacks have the server encode the audio: it starts where each transcode
+  starts, has its gaps filled with silence and is padded to the end of the video.
+- A transcode that seeks into a source without an index of its keyframes, such as a transport stream,
+  gets its first picture from the next keyframe, which can be seconds after its start, and a player that
+  jumped there stands still that long. Every transcode repeats that picture from its start on: the worker
+  for the interpolated video, an fps filter for the source as it is.
 - The interpolated frames get the source's own timestamps and pixel shape, which the worker's stream does
   not carry.
 
-A browser that plays HLS by itself, as Chrome does, finishes the segment it is loading before it asks for
-the one a seek needs, and that segment may be waiting for its interpolated version. The plugin's script in
-the web client tells the server of a seek the moment it starts, and the server answers the waiting request
-with what it has.
+A browser's own HLS player finishes the segment it is loading before it asks for the one a seek needs, and
+that segment may be waiting for its interpolated version. Where the web client plays with one, the plugin's
+script tells the server of a seek the moment it starts, and the server answers the waiting request with
+what it has.
 
 The worker can run on any machine that reaches the server, so moving it to stronger hardware means starting
 the container there and changing its address in the plugin's settings. Without a GPU it decodes and encodes
@@ -89,10 +122,12 @@ video, takes over its slot; a second device plays the video as it is until the w
 
 ## What it does not do
 
-- It works on HLS transcodes only, which is what the web client plays.
+- It works on HLS transcodes only, which is what the web client plays, and for players that take MPEG-TS
+  segments, which the web client does in every browser.
 - Video whose length the server does not know, which it plays like a live stream, plays as it is.
-- It leaves HDR, deeper than 8-bit and interlaced video alone, and transcodes that burn in subtitles or
-  decode on hardware other than VA-API. Those play the way the server plays them.
+- It leaves HDR, deeper than 8-bit and interlaced video alone, video that is stored turned, as a phone held
+  upright records it, and transcodes that burn in subtitles or decode on hardware other than VA-API. Those
+  play the way the server plays them.
 - Clients with their own player, such as Findroid, Android TV or the Android app's integrated player, do not
   show the choice.
 

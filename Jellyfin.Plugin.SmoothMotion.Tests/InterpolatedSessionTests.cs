@@ -16,7 +16,7 @@ public sealed class InterpolatedSessionTests : IDisposable
     public InterpolatedSessionTests()
     {
         var plan = new InterpolationPlan("/media/a.mp4", null, 0, 1920, 1080, new FrameRate(30000, 1001));
-        var setup = new SessionSetup(plan, string.Empty, new SegmentTiming(10_020_000, null), 302, ".mp4", null);
+        var setup = new SessionSetup(plan, string.Empty, new SegmentTiming(10_020_000, null), 302, 302.6m, ".mp4", null);
         _session = new InterpolatedSession("session", "device", Guid.Empty, Path.Combine(_folder, "abc.m3u8"), setup);
         Directory.CreateDirectory(_session.PassFolder);
     }
@@ -70,6 +70,38 @@ public sealed class InterpolatedSessionTests : IDisposable
         Assert.Equal(9, _session.FirstMissingOriginal(7, 20));
         Assert.Null(_session.FirstMissingOriginal(7, 9));
         Assert.Equal(2, _session.MissingOriginalsFrom(5, 20));
+    }
+
+    [Fact]
+    public void IsUnavailable_RemembersTheSegmentsNothingCouldMakeForAMinute()
+    {
+        var now = DateTime.UtcNow;
+        Assert.False(_session.IsUnavailable(35, now));
+
+        _session.NoteUnavailable(35, now);
+        _session.NoteUnavailable(38, now.AddSeconds(40));
+
+        Assert.True(_session.IsUnavailable(35, now.AddSeconds(59)));
+        Assert.True(_session.IsUnavailable(38, now.AddSeconds(59)));
+        Assert.False(_session.IsUnavailable(36, now.AddSeconds(59)));
+        Assert.False(_session.IsUnavailable(35, now.AddSeconds(60)));
+
+        // A note that has run out goes when the next one comes.
+        _session.NoteUnavailable(40, now.AddSeconds(70));
+
+        Assert.False(_session.IsUnavailable(35, now.AddSeconds(70)));
+        Assert.True(_session.IsUnavailable(38, now.AddSeconds(70)));
+        Assert.True(_session.IsUnavailable(40, now.AddSeconds(70)));
+    }
+
+    [Fact]
+    public void ServerSeeksBefore_IsForSegmentsInTheLastFiveSeconds()
+    {
+        // The video is 302.6 s long, and segment 297 starts at 297.594 s.
+        Assert.False(_session.Setup.ServerSeeksBefore(0));
+        Assert.False(_session.Setup.ServerSeeksBefore(297));
+        Assert.True(_session.Setup.ServerSeeksBefore(298));
+        Assert.False((_session.Setup with { Runtime = null }).ServerSeeksBefore(298));
     }
 
     [Fact]

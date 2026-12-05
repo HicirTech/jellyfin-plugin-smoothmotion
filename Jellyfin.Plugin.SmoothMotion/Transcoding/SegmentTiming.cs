@@ -38,11 +38,25 @@ internal sealed record SegmentTiming(long SegmentTicks, SourceTiming? Source)
         => TimeSpan.FromTicks(segment * SegmentTicks).ToString(@"hh\:mm\:ss\.fff", CultureInfo.InvariantCulture);
 
     /// <summary>
+    /// Gets the source's timestamp at the position a transcode started at a segment seeks to.
+    /// </summary>
+    /// <param name="segment">The segment.</param>
+    /// <returns>The time in seconds, or <c>null</c> when the source's timing is unknown.</returns>
+    public decimal? SourceTimeOf(int segment) => Source?.Start + StartOf(segment);
+
+    /// <summary>
     /// Gets the time of the first frame of a transcode started at a segment.
     /// </summary>
     /// <param name="segment">The segment.</param>
     /// <returns>The time in seconds, as the source's timestamps count it.</returns>
-    public decimal FirstFrameOf(int segment) => Source?.FirstFrameAt(StartOf(segment)) ?? StartOf(segment);
+    public decimal FirstFrameOf(int segment) => KnownFirstFrameOf(segment) ?? StartOf(segment);
+
+    /// <summary>
+    /// Gets the time of the first frame of a transcode started at a segment, where the source's timing is known.
+    /// </summary>
+    /// <param name="segment">The segment.</param>
+    /// <returns>The time in seconds, as the source's timestamps count it, or <c>null</c>.</returns>
+    public decimal? KnownFirstFrameOf(int segment) => Source?.FirstFrameAt(StartOf(segment));
 
     /// <summary>
     /// Gets the keyframe expression that makes a transcode started at a segment begin each later segment

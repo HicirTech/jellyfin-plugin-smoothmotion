@@ -19,9 +19,10 @@ namespace Jellyfin.Plugin.SmoothMotion.Playback;
 /// Turns a playback request that carries the interpolation marker into a 60 fps transcode.
 /// </summary>
 /// <remarks>
-/// The request is changed to rule out direct play and video stream copy, and the transcoding URL in
-/// the answer gets <c>Framerate=60</c>, which the transcode manager recognises. Videos that are 60 fps
-/// already, or that cannot be interpolated, play as the request would have played them anyway.
+/// The request is changed to rule out direct play and video stream copy and to ask for MPEG-TS segments,
+/// and the transcoding URL in the answer gets <c>Framerate=60</c>, which the transcode manager recognises.
+/// Videos that are 60 fps already, that cannot be interpolated or whose transcode did not start, and
+/// players that take no MPEG-TS segments play as the request would have played them anyway.
 /// </remarks>
 internal sealed partial class PlaybackInfoMiddleware
 {
@@ -37,12 +38,14 @@ internal sealed partial class PlaybackInfoMiddleware
 
     private readonly RequestDelegate _next;
     private readonly IMediaSourceManager _mediaSourceManager;
+    private readonly StartFailures _failures;
     private readonly ILogger<PlaybackInfoMiddleware> _logger;
 
-    public PlaybackInfoMiddleware(RequestDelegate next, IMediaSourceManager mediaSourceManager, ILogger<PlaybackInfoMiddleware> logger)
+    public PlaybackInfoMiddleware(RequestDelegate next, IMediaSourceManager mediaSourceManager, StartFailures failures, ILogger<PlaybackInfoMiddleware> logger)
     {
         _next = next;
         _mediaSourceManager = mediaSourceManager;
+        _failures = failures;
         _logger = logger;
     }
 
@@ -52,7 +55,7 @@ internal sealed partial class PlaybackInfoMiddleware
         if (WorkerSettings.Current is null
             || PlaybackInfoPath().Match(request.Path.Value ?? string.Empty) is not { Success: true } match
             || !Guid.TryParse(match.Groups["id"].Value, out var itemId)
-            || !await HasMarkerAsync(request).ConfigureAwait(false)
+            || await ReadMarkedAsync(request).ConfigureAwait(false) is not { } posted
             || _mediaSourceManager.GetMediaStreams(itemId).FirstOrDefault(stream => stream.Type == MediaStreamType.Video) is not { } video
             || !InterpolationRequest.CanInterpolate(video))
         {
@@ -60,37 +63,150 @@ internal sealed partial class PlaybackInfoMiddleware
             return;
         }
 
+        if (_failures.Find(itemId, DateTime.UtcNow, out var first))
+        {
+            _logger.LogInformation("Not interpolating {ItemId}: its transcode did not start a while ago", itemId);
+            if (first)
+            {
+                AllowDirectPlay(request);
+            }
+
+            await _next(context).ConfigureAwait(false);
+            return;
+        }
+
+        if (!KeepTransportStreamSegments(posted))
+        {
+            _logger.LogInformation("Not interpolating {ItemId}: its player does not take MPEG-TS segments", itemId);
+            await _next(context).ConfigureAwait(false);
+            return;
+        }
+
         _logger.LogInformation("Playing {ItemId} interpolated to {FrameRate} fps", itemId, InterpolationRequest.TargetFrameRate);
+        ReplaceBody(request, posted);
         ForceVideoTranscode(request);
         await RewriteTranscodingUrlsAsync(context, video.Height > MaxHeight).ConfigureAwait(false);
     }
 
-    private static async Task<bool> HasMarkerAsync(HttpRequest request)
+    /// <summary>
+    /// Leaves a posted device profile only its MPEG-TS way of taking a video as HLS, so that the server
+    /// transcodes into segments a player can join across the session's two tracks.
+    /// </summary>
+    /// <remarks>
+    /// hls.js, which the web client plays with in every browser but Safari, hands fMP4 segments to the
+    /// browser as they are, audio and video in one buffer. Where a segment of one track follows one of the
+    /// other and their audio does not meet to the frame, the browser discards the segment's video, and the
+    /// player stands still for good. MPEG-TS it takes apart itself, into a buffer each, and closes the gaps.
+    /// </remarks>
+    /// <param name="posted">The body of the playback request, changed in place.</param>
+    /// <returns><c>false</c> when the profile names no such way; it is left as it was then.</returns>
+    internal static bool KeepTransportStreamSegments(JsonObject posted)
     {
-        if (long.TryParse(request.Query["MaxStreamingBitrate"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var bitrate))
-        {
-            return InterpolationRequest.IsMarked(bitrate);
-        }
-
-        // Clients built on the SDK send the options in the body instead of the query.
-        if (request.ContentLength is not > 0 || request.ContentType?.Contains("json", StringComparison.OrdinalIgnoreCase) != true)
+        if (posted["DeviceProfile"]?["TranscodingProfiles"] is not JsonArray profiles
+            || !profiles.Any(profile => IsHlsVideo(profile) && IsTransportStream(profile)))
         {
             return false;
+        }
+
+        for (var index = profiles.Count - 1; index >= 0; index--)
+        {
+            if (IsHlsVideo(profiles[index]) && !IsTransportStream(profiles[index]))
+            {
+                profiles.RemoveAt(index);
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Makes a transcoding URL of the server's ask for 60 fps video in one-second segments.
+    /// </summary>
+    /// <param name="url">The URL.</param>
+    /// <param name="scaleDown">Whether the source is larger than what can be interpolated.</param>
+    /// <returns>The URL, unchanged when it is not for HLS in MPEG-TS segments.</returns>
+    internal static string AskForSmoothVideo(string url, bool scaleDown)
+    {
+        if (!TransportStreamSegments().IsMatch(url))
+        {
+            return url;
+        }
+
+        if (!FramerateParameter().IsMatch(url))
+        {
+            url += string.Create(CultureInfo.InvariantCulture, $"&Framerate={InterpolationRequest.TargetFrameRate}");
+        }
+
+        if (scaleDown && !MaxHeightParameter().IsMatch(url))
+        {
+            url += string.Create(CultureInfo.InvariantCulture, $"&MaxWidth={MaxWidth}&MaxHeight={MaxHeight}");
+        }
+
+        if (!SegmentLengthParameter().IsMatch(url))
+        {
+            url += string.Create(CultureInfo.InvariantCulture, $"&SegmentLength={SegmentSeconds}");
+        }
+
+        return url;
+    }
+
+    // Gets the body of a request that carries the marker. The web client sends the bitrate in the query
+    // and its device profile in the body; clients built on the SDK send both in the body.
+    private static async Task<JsonObject?> ReadMarkedAsync(HttpRequest request)
+    {
+        var inQuery = long.TryParse(request.Query["MaxStreamingBitrate"], NumberStyles.Integer, CultureInfo.InvariantCulture, out var bitrate);
+        if ((inQuery && !InterpolationRequest.IsMarked(bitrate))
+            || request.ContentLength is not > 0
+            || request.ContentType?.Contains("json", StringComparison.OrdinalIgnoreCase) != true)
+        {
+            return null;
         }
 
         request.EnableBuffering();
         var body = await JsonNode.ParseAsync(request.Body, NodeOptions).ConfigureAwait(false);
         request.Body.Position = 0;
-        return body?["MaxStreamingBitrate"] is JsonValue value && value.TryGetValue(out long posted) && InterpolationRequest.IsMarked(posted);
+        return body is JsonObject posted
+            && (inQuery || (posted["MaxStreamingBitrate"] is JsonValue value && value.TryGetValue(out long inBody) && InterpolationRequest.IsMarked(inBody)))
+            ? posted
+            : null;
     }
 
+    private static void ReplaceBody(HttpRequest request, JsonObject posted)
+    {
+        var body = System.Text.Encoding.UTF8.GetBytes(posted.ToJsonString());
+        request.Body = new MemoryStream(body);
+        request.ContentLength = body.Length;
+    }
+
+    private static bool IsHlsVideo(JsonNode? profile)
+        => Is(profile?["Type"], "Video") && Is(profile?["Protocol"], "hls");
+
+    private static bool IsTransportStream(JsonNode? profile) => Is(profile?["Container"], "ts");
+
+    private static bool Is(JsonNode? node, string text)
+        => node is JsonValue value && value.TryGetValue(out string? named) && string.Equals(named, text, StringComparison.OrdinalIgnoreCase);
+
     // The query wins over the body for these options, so setting them here holds for either kind of client.
+    // Audio copy is ruled out too, but in the stream's requests, see SegmentMiddleware: the web client
+    // tries a playback that failed once more only while its address leaves one kind of copy open.
     private static void ForceVideoTranscode(HttpRequest request)
     {
         var query = QueryHelpers.ParseQuery(request.QueryString.Value);
         query["EnableDirectPlay"] = "false";
         query["EnableDirectStream"] = "false";
         query["AllowVideoStreamCopy"] = "false";
+        request.QueryString = QueryString.Create(query);
+    }
+
+    // After a playback that failed, the web client asks again with playing the file itself ruled out, as
+    // if that had failed. Here it was the plugin that ruled it out, so this request gets it back.
+    private static void AllowDirectPlay(HttpRequest request)
+    {
+        var query = QueryHelpers.ParseQuery(request.QueryString.Value);
+        query["EnableDirectPlay"] = "true";
+        query["EnableDirectStream"] = "true";
+        query["AllowVideoStreamCopy"] = "true";
+        query["AllowAudioStreamCopy"] = "true";
         request.QueryString = QueryString.Create(query);
     }
 
@@ -131,26 +247,6 @@ internal sealed partial class PlaybackInfoMiddleware
         await original.WriteAsync(body, context.RequestAborted).ConfigureAwait(false);
     }
 
-    private static string AskForSmoothVideo(string url, bool scaleDown)
-    {
-        if (!FramerateParameter().IsMatch(url))
-        {
-            url += string.Create(CultureInfo.InvariantCulture, $"&Framerate={InterpolationRequest.TargetFrameRate}");
-        }
-
-        if (scaleDown && !MaxHeightParameter().IsMatch(url))
-        {
-            url += string.Create(CultureInfo.InvariantCulture, $"&MaxWidth={MaxWidth}&MaxHeight={MaxHeight}");
-        }
-
-        if (!SegmentLengthParameter().IsMatch(url))
-        {
-            url += string.Create(CultureInfo.InvariantCulture, $"&SegmentLength={SegmentSeconds}");
-        }
-
-        return url;
-    }
-
     [GeneratedRegex(@"/Items/(?<id>[0-9a-f-]{32,36})/PlaybackInfo$", RegexOptions.IgnoreCase)]
     private static partial Regex PlaybackInfoPath();
 
@@ -162,4 +258,7 @@ internal sealed partial class PlaybackInfoMiddleware
 
     [GeneratedRegex(@"[?&]SegmentLength=", RegexOptions.IgnoreCase)]
     private static partial Regex SegmentLengthParameter();
+
+    [GeneratedRegex(@"\.m3u8\?(.*&)?SegmentContainer=ts(&|$)", RegexOptions.IgnoreCase)]
+    private static partial Regex TransportStreamSegments();
 }

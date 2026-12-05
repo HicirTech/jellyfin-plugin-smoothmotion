@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Threading;
@@ -29,8 +30,13 @@ internal sealed class InterpolatedSession
     // A failed or idle run is not started again sooner than this, except for a seek.
     private static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(10);
 
+    // A segment that no transcode could make is not tried again sooner than this. A player that waits for
+    // one asks for it every ten seconds, and each try is a transcode that fails.
+    private static readonly TimeSpan UnavailableFor = TimeSpan.FromMinutes(1);
+
     private readonly Lock _lock = new();
     private readonly string _serverFolder;
+    private readonly Dictionary<int, DateTime> _unavailable = [];
     private SegmentRun? _run;
     private (int Start, DateTime At)? _pending;
     private int _generation;
@@ -322,6 +328,62 @@ internal sealed class InterpolatedSession
             {
                 _anchor = anchor with { ServedAt = now };
             }
+        }
+    }
+
+    /// <summary>
+    /// Notes that no transcode could make a segment: the source has nothing there, as past the end of a
+    /// file that was cut short.
+    /// </summary>
+    /// <param name="segment">The segment.</param>
+    /// <param name="now">The time.</param>
+    public void NoteUnavailable(int segment, DateTime now)
+    {
+        lock (_lock)
+        {
+            // A player that jumps about where the source has nothing leaves a note for each segment it
+            // tried; the ones that no longer count go as the next one comes.
+            foreach (var (noted, at) in _unavailable)
+            {
+                if (now - at >= UnavailableFor)
+                {
+                    _unavailable.Remove(noted);
+                }
+            }
+
+            _unavailable[segment] = now;
+        }
+    }
+
+    /// <summary>
+    /// Gets whether no transcode could make a segment a short while ago.
+    /// </summary>
+    /// <param name="segment">The segment.</param>
+    /// <param name="now">The time.</param>
+    /// <returns><c>true</c> while the segment is not worth another try.</returns>
+    public bool IsUnavailable(int segment, DateTime now)
+    {
+        lock (_lock)
+        {
+            return _unavailable.TryGetValue(segment, out var at) && now - at < UnavailableFor;
+        }
+    }
+
+    /// <summary>
+    /// Gets whether the plugin's last pass started at a segment a short while ago and ended without it.
+    /// </summary>
+    /// <remarks>
+    /// A pass that is stopped is taken from the session first, so one that is still here ended by itself:
+    /// the source has nothing there for a transcode, and another pass would end the same way.
+    /// </remarks>
+    /// <param name="segment">The segment.</param>
+    /// <param name="now">The time.</param>
+    /// <returns><c>true</c> while another pass from the segment is not worth starting.</returns>
+    public bool PassFoundNothingAt(int segment, DateTime now)
+    {
+        lock (_lock)
+        {
+            return _pass?.State is { Ended: true } pass && pass.Start == segment && pass.Next == segment && now - pass.StartedAt < UnavailableFor;
         }
     }
 
