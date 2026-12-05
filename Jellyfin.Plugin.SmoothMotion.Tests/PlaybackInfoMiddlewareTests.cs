@@ -66,4 +66,29 @@ public class PlaybackInfoMiddlewareTests
     {
         Assert.Equal(url, PlaybackInfoMiddleware.AskForSmoothVideo(url, true));
     }
+
+    [Fact]
+    public void WithoutBitrateLimit_AsksForTheWebClientsHighestBitrateInPlaceOfTheChoices()
+    {
+        var query = PlaybackInfoMiddleware.WithoutBitrateLimit("?UserId=u&StartTimeTicks=0&MaxStreamingBitrate=20006060&AutoOpenLiveStream=true");
+
+        Assert.Equal(
+            ["AutoOpenLiveStream=true", "MaxStreamingBitrate=120000000", "StartTimeTicks=0", "UserId=u"],
+            query.TrimStart('?').Split('&').Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void WithoutBitrateLimit_FindsTheBitrateWhateverItsCase()
+    {
+        Assert.Equal("?maxstreamingbitrate=120000000", PlaybackInfoMiddleware.WithoutBitrateLimit("?maxstreamingbitrate=20006060"));
+    }
+
+    [Theory]
+    [InlineData("?UserId=u", new[] { "MaxStreamingBitrate=120000000", "UserId=u" })]
+    [InlineData("", new[] { "MaxStreamingBitrate=120000000" })]
+    [InlineData(null, new[] { "MaxStreamingBitrate=120000000" })]
+    public void WithoutBitrateLimit_NamesTheBitrateForAClientThatSentItInTheBody(string? query, string[] expected)
+    {
+        Assert.Equal(expected, PlaybackInfoMiddleware.WithoutBitrateLimit(query).TrimStart('?').Split('&').Order(StringComparer.Ordinal));
+    }
 }
