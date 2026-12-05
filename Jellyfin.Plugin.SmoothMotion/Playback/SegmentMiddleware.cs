@@ -13,6 +13,7 @@ using MediaBrowser.Controller.Net;
 using MediaBrowser.Controller.Session;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Extensions;
+using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Primitives;
 
@@ -34,6 +35,10 @@ namespace Jellyfin.Plugin.SmoothMotion.Playback;
 /// interpolated segment for as long as the player has video left to play, so that a slow or missing
 /// worker costs smoothness and never a stall.
 /// </para>
+/// <para>
+/// A session that plays is never answered with an error. Where nothing can make a segment, as past the
+/// end of a file that was cut short, its request gets no answer.
+/// </para>
 /// </remarks>
 internal sealed partial class SegmentMiddleware
 {
@@ -54,6 +59,10 @@ internal sealed partial class SegmentMiddleware
     // A report that was on its way when the player seeked still tells the old position; one that
     // comes this long after the seek's request was sent after it. Sooner ones have to fit the seek.
     private static readonly TimeSpan ReportDelay = TimeSpan.FromSeconds(2);
+
+    // How long a request for a segment that nothing can make is left without an answer. hls.js gives a
+    // request up after ten seconds and asks again; this is for players that never do.
+    private static readonly TimeSpan LeftOpen = TimeSpan.FromSeconds(30);
 
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _turns = new(StringComparer.Ordinal);
     private readonly RequestDelegate _next;
@@ -93,15 +102,23 @@ internal sealed partial class SegmentMiddleware
 
         if (MainPlaylist().IsMatch(path))
         {
+            EncodeAudio(context.Request);
             await ReadSegmentLengthAsync(context, sessionId).ConfigureAwait(false);
             return;
         }
 
         if (SegmentPath().Match(path) is not { Success: true } match)
         {
+            if (MasterPlaylist().IsMatch(path))
+            {
+                EncodeAudio(context.Request);
+            }
+
             await _next(context).ConfigureAwait(false);
             return;
         }
+
+        EncodeAudio(context.Request);
 
         // One request at a time per session: a player's next request has to see what the last one started.
         if (_turns.Count >= MaxSessions)
@@ -114,20 +131,31 @@ internal sealed partial class SegmentMiddleware
         var segment = int.Parse(match.Groups["segment"].Value, CultureInfo.InvariantCulture);
         InterpolatedSession? session = null;
         string? moved = null;
+        var unavailable = false;
         try
         {
-            session = segment >= 0 ? await FindAllowedAsync(context, sessionId).ConfigureAwait(false) : null;
-            if (session is not null)
+            session = await FindAllowedAsync(context, sessionId).ConfigureAwait(false);
+            if (session is null)
             {
-                var now = DateTime.UtcNow;
-                var seek = session.Observe(segment, now);
+                // The server answers what is not interpolated and a session's first request, which
+                // starts its transcode.
+                await _next(context).ConfigureAwait(false);
+                return;
+            }
+
+            var now = DateTime.UtcNow;
+            var seek = session.Observe(segment, now);
+            unavailable = session.IsUnavailable(segment, now);
+            if (!unavailable)
+            {
                 moved = MoveRun(session, segment, seek, now);
                 var track = "interpolated";
+                var empty = false;
                 var file = await InterpolatedAsync(session, segment, seek, now, context.RequestAborted).ConfigureAwait(false);
                 if (file is null)
                 {
                     track = "original";
-                    file = await _sessions.GetOriginalAsync(
+                    (file, empty) = await _sessions.GetOriginalAsync(
                         session,
                         segment,
                         () => _transcodeManager.GetTranscodingJob(sessionId),
@@ -143,23 +171,40 @@ internal sealed partial class SegmentMiddleware
                     _sessions.KeepAhead(session, segment, _transcodeManager.GetTranscodingJob(sessionId));
                     return;
                 }
-            }
 
-            // The server answers what is not interpolated, the init segment, which starts its transcode,
-            // and what the plugin could not get made.
-            await _next(context).ConfigureAwait(false);
-            session?.Served(segment, DateTime.UtcNow);
+                // The server answers what the plugin could not get made: it starts its transcode over at the
+                // segment. Where a pass of the plugin's found nothing to transcode, the server's would not
+                // start either, unless it seeks elsewhere; and one that did not start keeps the server from
+                // starting another for the session, see InterpolatingTranscodeManager.
+                if ((!empty || session.Setup.ServerSeeksBefore(segment)) && await AnswerFromServerAsync(context).ConfigureAwait(false))
+                {
+                    session.Served(segment, DateTime.UtcNow);
+                    return;
+                }
+
+                unavailable = true;
+                session.NoteUnavailable(segment, DateTime.UtcNow);
+                _logger.LogInformation(
+                    "Nothing could make segment {Segment} of {Path}; its request gets no answer, and the player goes on with what it has",
+                    segment,
+                    session.Setup.Plan.InputPath);
+            }
         }
         finally
         {
-            // The player has its segment, or has given up on it; either way the run goes where the player is.
-            if (session is not null && moved is not null)
+            // The player has its segment, or has given up on it; either way the run goes where the player
+            // is, unless nothing can be made there.
+            if (session is not null && moved is not null && !unavailable)
             {
                 _sessions.Follow(session, segment, moved);
             }
 
             turn.Release();
         }
+
+        // Only a request for a segment that nothing can make gets here, after its session's turn: the
+        // player's next request, for another part of the video, does not wait for this one.
+        await LeaveOpenAsync(context).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -222,6 +267,16 @@ internal sealed partial class SegmentMiddleware
         return true;
     }
 
+    // Has the server encode the audio of an interpolated playback instead of copying it: only then can
+    // its transcodes fill what a source's audio lacks, see TrackCommand, and a damaged packet does not
+    // reach the player's decoder. The playback's address does not say so, see PlaybackInfoMiddleware.
+    private static void EncodeAudio(HttpRequest request)
+    {
+        var options = QueryHelpers.ParseQuery(request.QueryString.Value);
+        options["AllowAudioStreamCopy"] = "false";
+        request.QueryString = QueryString.Create(options);
+    }
+
     // The server's playlist is where the exact length of a segment is written; the transcode that starts
     // with the first request has to know it.
     private async Task ReadSegmentLengthAsync(HttpContext context, string sessionId)
@@ -248,6 +303,53 @@ internal sealed partial class SegmentMiddleware
 
         playlist.Position = 0;
         await playlist.CopyToAsync(body, context.RequestAborted).ConfigureAwait(false);
+    }
+
+    // Has the server answer a playing session's request, and passes its answer on unless it is an error.
+    // The answer is kept back to be looked at first; a segment is a megabyte or two.
+    private async Task<bool> AnswerFromServerAsync(HttpContext context)
+    {
+        var body = context.Response.Body;
+        using var answer = new MemoryStream();
+        context.Response.Body = answer;
+        try
+        {
+            await _next(context).ConfigureAwait(false);
+        }
+        finally
+        {
+            context.Response.Body = body;
+        }
+
+        if (context.Response.StatusCode >= StatusCodes.Status400BadRequest)
+        {
+            return false;
+        }
+
+        answer.Position = 0;
+        await answer.CopyToAsync(body, context.RequestAborted).ConfigureAwait(false);
+        return true;
+    }
+
+    // The web client ends a playback that has started at the first segment request that is answered with
+    // an error: for good, without a message or another try, and also when the segment is for half a minute
+    // ahead of what plays. Past the end of a file that was cut short no transcode has anything to make, and
+    // the server's answer is an error. A request without an answer only makes the player wait, once it has
+    // played what it has, as it does with the file itself; a seek back plays on.
+    private static async Task LeaveOpenAsync(HttpContext context)
+    {
+        try
+        {
+            await Task.Delay(LeftOpen, context.RequestAborted).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // The player has given the request up.
+            return;
+        }
+
+        context.Response.Clear();
+        context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
     }
 
     // Gets the interpolated segment when it is there or comes in time.
@@ -389,11 +491,14 @@ internal sealed partial class SegmentMiddleware
         return true;
     }
 
-    [GeneratedRegex(@"/videos/[0-9a-f-]{32,36}/hls1/[^/]+/(?<segment>-?\d+)\.(?<extension>[a-z0-9]+)$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"/videos/[0-9a-f-]{32,36}/hls1/[^/]+/(?<segment>\d+)\.(?<extension>[a-z0-9]+)$", RegexOptions.IgnoreCase)]
     private static partial Regex SegmentPath();
 
     [GeneratedRegex(@"/videos/[0-9a-f-]{32,36}/main\.m3u8$", RegexOptions.IgnoreCase)]
     private static partial Regex MainPlaylist();
+
+    [GeneratedRegex(@"/videos/[0-9a-f-]{32,36}/master\.m3u8$", RegexOptions.IgnoreCase)]
+    private static partial Regex MasterPlaylist();
 
     [GeneratedRegex(@"actualSegmentLengthTicks=([1-9]\d*)", RegexOptions.IgnoreCase)]
     private static partial Regex SegmentLength();

@@ -40,13 +40,18 @@ internal static class InterpolationRequest
     /// <summary>
     /// Gets a value indicating whether a video stream plays below 60 fps and can be interpolated.
     /// </summary>
+    /// <remarks>
+    /// Video that is stored turned, as a phone held upright records it, is left alone: the worker turns it
+    /// as it decodes, and the server's filters, which turn the source, would turn its frames once more.
+    /// </remarks>
     /// <param name="video">The video stream.</param>
     /// <returns><c>true</c> when the stream qualifies.</returns>
     public static bool CanInterpolate(MediaStream video)
         => video.Type == MediaStreamType.Video
             && SourceRate(video) < SmoothFrameRate
             && !video.IsInterlaced
-            && (video.BitDepth ?? MaxBitDepth) <= MaxBitDepth;
+            && (video.BitDepth ?? MaxBitDepth) <= MaxBitDepth
+            && (video.Rotation ?? 0) == 0;
 
     /// <summary>
     /// Gets the frame rate a video stream plays at, if it is known.

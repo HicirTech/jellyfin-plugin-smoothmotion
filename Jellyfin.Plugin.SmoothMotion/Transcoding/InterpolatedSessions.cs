@@ -157,6 +157,14 @@ internal sealed class InterpolatedSessions : ISeekNotices, IDisposable
             return (commandLine, null, 0);
         }
 
+        // A browser discards an fMP4 segment whose audio does not meet the segment before it to the frame,
+        // which segments of two tracks only do by chance; see PlaybackInfoMiddleware, which asks for MPEG-TS.
+        if (command.ValueOf("-hls_segment_type") is { } segments && segments != "mpegts")
+        {
+            _logger.LogInformation("Not interpolating {Path}: its segments are not MPEG-TS", path);
+            return (commandLine, null, 0);
+        }
+
         if (!InterpolationPlan.TryCreate(state, command, out var plan, out var reason))
         {
             _logger.LogInformation("Not interpolating {Path}: {Reason}", path, reason);
@@ -172,8 +180,10 @@ internal sealed class InterpolatedSessions : ISeekNotices, IDisposable
 
         var source = await _probe.GetAsync(plan.InputPath, plan.VideoIndex, cancellationToken).ConfigureAwait(false);
         var timing = new SegmentTiming(ticks, source?.Timing);
-        var lastSegment = state.RunTimeTicks is { } runtime && runtime > 0 ? (int)((runtime - 1) / ticks) : int.MaxValue;
-        var setup = new SessionSetup(plan, commandLine, timing, lastSegment, Path.GetExtension(command.ValueOf("-hls_segment_filename")) ?? ".ts", source?.PixelAspectAt(plan.Width, plan.Height));
+        var runtime = state.RunTimeTicks is > 0 ? state.RunTimeTicks : null;
+        var lastSegment = runtime is { } length ? (int)((length - 1) / ticks) : int.MaxValue;
+        var seconds = (decimal?)runtime / TimeSpan.TicksPerSecond;
+        var setup = new SessionSetup(plan, commandLine, timing, lastSegment, seconds, Path.GetExtension(command.ValueOf("-hls_segment_filename")) ?? ".ts", source?.PixelAspectAt(plan.Width, plan.Height));
         var device = state.BaseRequest.DeviceId ?? id;
         var session = _sessions.AddOrUpdate(
             id,
@@ -194,7 +204,7 @@ internal sealed class InterpolatedSessions : ISeekNotices, IDisposable
             plan.SourceRate,
             plan.TargetRate,
             start);
-        return (TrackCommand.ForServer(commandLine, timing), session, start);
+        return (TrackCommand.ForServer(setup), session, start);
     }
 
     /// <summary>
@@ -240,8 +250,11 @@ internal sealed class InterpolatedSessions : ISeekNotices, IDisposable
     /// <param name="segment">The segment.</param>
     /// <param name="server">Gets the server's own transcode of the session, if it has one.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>The segment's file, or <c>null</c> when the plugin could not get it made.</returns>
-    public async Task<string?> GetOriginalAsync(InterpolatedSession session, int segment, Func<TranscodingJob?> server, CancellationToken cancellationToken)
+    /// <returns>
+    /// The segment's file, or <c>null</c> when the plugin could not get it made, and then whether a pass
+    /// that started at the segment ended without it: the source has nothing there for a transcode.
+    /// </returns>
+    public async Task<(string? Path, bool Empty)> GetOriginalAsync(InterpolatedSession session, int segment, Func<TranscodingJob?> server, CancellationToken cancellationToken)
     {
         var until = DateTime.UtcNow + OriginalTimeout;
         var started = false;
@@ -249,7 +262,7 @@ internal sealed class InterpolatedSessions : ISeekNotices, IDisposable
         {
             if (session.FindOriginal(segment) is { } path)
             {
-                return path;
+                return (path, false);
             }
 
             var job = server();
@@ -257,10 +270,12 @@ internal sealed class InterpolatedSessions : ISeekNotices, IDisposable
                 || (session.Pass is { } pass && SegmentPolicy.ComesSoon(segment, pass.Start, pass.Next, !pass.Ended));
             if (!comes)
             {
-                // A pass that ended without the segment has failed.
-                if (started || !StartPass(session, segment, job))
+                // A pass that ended without the segment has failed, and so would another.
+                var empty = session.PassFoundNothingAt(segment, DateTime.UtcNow);
+                if (started || empty || !StartPass(session, segment, job))
                 {
-                    return session.FindOriginal(segment);
+                    var made = session.FindOriginal(segment);
+                    return (made, empty && made is null);
                 }
 
                 started = true;
@@ -268,7 +283,7 @@ internal sealed class InterpolatedSessions : ISeekNotices, IDisposable
 
             if (DateTime.UtcNow >= until)
             {
-                return null;
+                return (null, false);
             }
 
             await Task.Delay(OriginalPoll, cancellationToken).ConfigureAwait(false);
@@ -287,7 +302,10 @@ internal sealed class InterpolatedSessions : ISeekNotices, IDisposable
     /// <param name="server">The server's own transcode of the session, if it has one.</param>
     public void KeepAhead(InterpolatedSession session, int segment, TranscodingJob? server)
     {
+        var now = DateTime.UtcNow;
         if (session.FirstMissingOriginal(segment + 1, segment + 1 + SegmentPolicy.Ahead) is not { } missing
+            || session.IsUnavailable(missing, now)
+            || session.PassFoundNothingAt(missing, now)
             || SegmentPolicy.ComesSoon(missing, session.ServerStart, session.ServerNext, server is { HasExited: false })
             || (session.Pass is { Ended: false } pass && missing >= pass.Start))
         {
@@ -302,6 +320,12 @@ internal sealed class InterpolatedSessions : ISeekNotices, IDisposable
     /// </summary>
     /// <param name="session">The session.</param>
     public void Stop(InterpolatedSession session) => session.EndRun()?.Dispose();
+
+    /// <summary>
+    /// Ends a session whose transcode the server could not start, which leaves its requests to the server.
+    /// </summary>
+    /// <param name="session">The session.</param>
+    public void GiveUp(InterpolatedSession session) => End(session, "the server's transcode did not start");
 
     /// <summary>
     /// Ends the sessions whose files the server deletes as it stops their transcodes.

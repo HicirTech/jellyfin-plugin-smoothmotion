@@ -19,6 +19,16 @@ public class SegmentTimingTests
     }
 
     [Fact]
+    public void SourceTimeOf_CountsASegmentsStartFromTheFilesStartTime()
+    {
+        // A recording whose timestamps start an hour in.
+        var recording = new SegmentTiming(10_020_000, new SourceTiming(3601.4m, 3601.465m, new FrameRate(30000, 1001)));
+
+        Assert.Equal(3611.42m, recording.SourceTimeOf(10));
+        Assert.Null(new SegmentTiming(10_020_000, null).SourceTimeOf(10));
+    }
+
+    [Fact]
     public void Parse_HasNoRateForFramesAtVaryingIntervals()
     {
         var timing = SourceTiming.Parse("""{"streams":[{"r_frame_rate":"120/1","avg_frame_rate":"2997/100","start_time":"0.5"}],"format":{"start_time":"0.5"}}""");

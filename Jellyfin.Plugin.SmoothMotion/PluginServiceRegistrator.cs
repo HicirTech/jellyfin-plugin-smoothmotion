@@ -23,6 +23,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         serviceCollection.AddSingleton<SourceRegistry>();
         serviceCollection.AddSingleton<WorkerClient>();
         serviceCollection.AddSingleton<SourceProbe>();
+        serviceCollection.AddSingleton<StartFailures>();
         serviceCollection.AddSingleton<InterpolatedSessions>();
         serviceCollection.AddSingleton<ISeekNotices>(provider => provider.GetRequiredService<InterpolatedSessions>());
         serviceCollection.AddTransient<IStartupFilter, MiddlewareStartupFilter>();
@@ -44,6 +45,7 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         services.AddSingleton<ITranscodeManager>(provider => new InterpolatingTranscodeManager(
             CreateOriginal(original, provider),
             provider.GetRequiredService<InterpolatedSessions>(),
+            provider.GetRequiredService<StartFailures>(),
             provider.GetRequiredService<ILogger<InterpolatingTranscodeManager>>()));
     }
 

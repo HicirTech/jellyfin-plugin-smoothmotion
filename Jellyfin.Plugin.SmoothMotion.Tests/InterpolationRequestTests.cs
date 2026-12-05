@@ -45,6 +45,19 @@ public class InterpolationRequestTests
     }
 
     [Fact]
+    public void CanInterpolate_LeavesVideoThatIsStoredTurnedAlone()
+    {
+        var video = Video(29.97f);
+        video.Rotation = 90;
+
+        Assert.False(InterpolationRequest.CanInterpolate(video));
+
+        video.Rotation = 0;
+
+        Assert.True(InterpolationRequest.CanInterpolate(video));
+    }
+
+    [Fact]
     public void CanInterpolate_UsesTheRealRateWhenTheAverageIsMissing()
     {
         var video = Video(null);
