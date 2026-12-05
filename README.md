@@ -11,7 +11,8 @@ The video player's quality list gets one more choice, "60 fps (interpolated)":
   for later videos, like any quality; picking Auto or a bitrate turns it off.
 - A start or a seek is at least as fast as without interpolation: the first seconds play as they are,
   then the interpolated frames take over.
-- Video at 59.94 fps or more plays as before.
+- Video at 59.94 fps or more is not interpolated. It plays as it does at the web client's highest quality,
+  and so does any other video the plugin leaves alone.
 - 29.97 and 23.976 fps become 59.94 fps; 30, 25 and 24 fps become 60 fps.
 - Interpolated video is at most 1080p. Larger sources are scaled down to it.
 - It comes in MPEG-TS segments, for which browsers take H.264, whatever the player gets otherwise, and
@@ -43,6 +44,12 @@ An interpolated playback rules out playing the file itself, so a video the serve
 not play at all, though its file plays. A transcode that does not start a playback is therefore noted: the
 web client asks again at once, and that request, like every one for the video in the next hour, is answered
 as it would be without the plugin.
+
+The quality list can only hand a bitrate back to the player, so the choice is one: 20 Mbit/s with a marker
+in its last digits. The server takes a bitrate for the most a player wants and transcodes a video above it.
+For a video that is not interpolated the plugin therefore asks for 120 Mbit/s, the highest bitrate in the
+web client's list. A 144 fps video of 20.2 Mbit/s was transcoded for the choice instead of played as it is,
+and the server's transcode of it never showed a picture.
 
 A file that was cut short plays up to where it ends, and past that no transcode has anything to make. The
 web client ends a playback that has started at the first segment request that is answered with an error:

@@ -22,7 +22,8 @@ namespace Jellyfin.Plugin.SmoothMotion.Playback;
 /// The request is changed to rule out direct play and video stream copy and to ask for MPEG-TS segments,
 /// and the transcoding URL in the answer gets <c>Framerate=60</c>, which the transcode manager recognises.
 /// Videos that are 60 fps already, that cannot be interpolated or whose transcode did not start, and
-/// players that take no MPEG-TS segments play as the request would have played them anyway.
+/// players that take no MPEG-TS segments play as they do at the web client's highest quality: the marker
+/// is a bitrate, and the server would hold them to it.
 /// </remarks>
 internal sealed partial class PlaybackInfoMiddleware
 {
@@ -33,6 +34,10 @@ internal sealed partial class PlaybackInfoMiddleware
     // A segment is served once the next one has begun, so playback waits for two segments of interpolated
     // video. Measured cold starts: 7.0 s with the default 3-second segments, 4.6 s with 2, 2.5 s with 1.
     private const int SegmentSeconds = 1;
+
+    // The highest bitrate in the web client's quality list, which is also what its device profile names
+    // as the most it takes.
+    private const int HighestBitrate = 120_000_000;
 
     private static readonly JsonNodeOptions NodeOptions = new() { PropertyNameCaseInsensitive = true };
 
@@ -55,11 +60,16 @@ internal sealed partial class PlaybackInfoMiddleware
         if (WorkerSettings.Current is null
             || PlaybackInfoPath().Match(request.Path.Value ?? string.Empty) is not { Success: true } match
             || !Guid.TryParse(match.Groups["id"].Value, out var itemId)
-            || await ReadMarkedAsync(request).ConfigureAwait(false) is not { } posted
-            || _mediaSourceManager.GetMediaStreams(itemId).FirstOrDefault(stream => stream.Type == MediaStreamType.Video) is not { } video
-            || !InterpolationRequest.CanInterpolate(video))
+            || await ReadMarkedAsync(request).ConfigureAwait(false) is not { } posted)
         {
             await _next(context).ConfigureAwait(false);
+            return;
+        }
+
+        if (_mediaSourceManager.GetMediaStreams(itemId).FirstOrDefault(stream => stream.Type == MediaStreamType.Video) is not { } video
+            || !InterpolationRequest.CanInterpolate(video))
+        {
+            await PlayWithoutInterpolationAsync(context).ConfigureAwait(false);
             return;
         }
 
@@ -71,14 +81,14 @@ internal sealed partial class PlaybackInfoMiddleware
                 AllowDirectPlay(request);
             }
 
-            await _next(context).ConfigureAwait(false);
+            await PlayWithoutInterpolationAsync(context).ConfigureAwait(false);
             return;
         }
 
         if (!KeepTransportStreamSegments(posted))
         {
             _logger.LogInformation("Not interpolating {ItemId}: its player does not take MPEG-TS segments", itemId);
-            await _next(context).ConfigureAwait(false);
+            await PlayWithoutInterpolationAsync(context).ConfigureAwait(false);
             return;
         }
 
@@ -150,6 +160,24 @@ internal sealed partial class PlaybackInfoMiddleware
         return url;
     }
 
+    /// <summary>
+    /// Makes the query of a playback request ask for the highest bitrate the web client offers.
+    /// </summary>
+    /// <remarks>
+    /// The quality list can only pass on a bitrate, so the choice is one, and the server takes a bitrate
+    /// for the most a player wants: a video above it is transcoded down to it instead of played as it is.
+    /// Measured with video at 144 fps and 20.2 Mbit/s, which is not interpolated: the server transcoded it
+    /// for the choice's 20 Mbit/s, and that transcode never showed a picture.
+    /// </remarks>
+    /// <param name="query">The query, with its question mark.</param>
+    /// <returns>The query with that bitrate in place of the one it named, or added to it.</returns>
+    internal static string WithoutBitrateLimit(string? query)
+    {
+        var options = QueryHelpers.ParseQuery(query);
+        options["MaxStreamingBitrate"] = HighestBitrate.ToString(CultureInfo.InvariantCulture);
+        return QueryString.Create(options).Value ?? string.Empty;
+    }
+
     // Gets the body of a request that carries the marker. The web client sends the bitrate in the query
     // and its device profile in the body; clients built on the SDK send both in the body.
     private static async Task<JsonObject?> ReadMarkedAsync(HttpRequest request)
@@ -208,6 +236,14 @@ internal sealed partial class PlaybackInfoMiddleware
         query["AllowVideoStreamCopy"] = "true";
         query["AllowAudioStreamCopy"] = "true";
         request.QueryString = QueryString.Create(query);
+    }
+
+    // A video that plays without interpolation is not held to the choice's bitrate. The query wins over
+    // the body for it, as for the options above.
+    private Task PlayWithoutInterpolationAsync(HttpContext context)
+    {
+        context.Request.QueryString = new QueryString(WithoutBitrateLimit(context.Request.QueryString.Value));
+        return _next(context);
     }
 
     private async Task RewriteTranscodingUrlsAsync(HttpContext context, bool scaleDown)
